@@ -1,0 +1,21 @@
+{
+  "torneos": [33232, "minibench"],
+  "topes_usd_por_mes_de_cada_torneo": {"minibench": 60},
+  "modelo": "claude-opus-5-6",
+  "esfuerzo": "high",
+  "tope_usd_por_pregunta": 1.0,
+  "tope_usd_por_mes": 90,
+  "max_preguntas_por_corrida": 12,
+  "max_intentos_por_pregunta": 2,
+  "minutos_minimos_antes_del_cierre": 10,
+  "dias_sin_enviar_para_avisar": 7,
+  "usd_promedio_para_avisar": 0.42,
+  "puntaje_medio_para_buscar_un_error": -12,
+  "primera_pregunta_a_mas_tardar": {"33232": "2027-01-28"},
+  "recordatorios": {
+    "2027-01-18": "Falta el registro B del preregistro: datos de la temporada, y bajar el tope de MiniBench a 45. Avisale a Claude.",
+    "2027-02-09": "Toca decidir si MiniBench sigue (tres rondas cerradas). Avisale a Claude.",
+    "2027-05-10": "Toca decidir si el bot corre en la temporada de mayo mientras sale el resultado. Avisale a Claude.",
+    "2027-07-15": "Vence la lectura final de la temporada de enero. Avisale a Claude."
+  }
+}

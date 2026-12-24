@@ -1,0 +1,491 @@
+"""Ensayo sin claves: un Metaculus de mentira y un Claude de mentira en esta PC.
+
+  python probar.py         todas las pruebas (segundos, no gasta nada)
+  python probar.py --real  una vuelta entera con el Claude de verdad contra el Metaculus de mentira
+"""
+import concurrent.futures, http.server, json, os, subprocess, sys, tempfile, threading, time, unittest
+
+AQUI = os.path.dirname(os.path.abspath(__file__))
+os.environ["METACULUS_API"] = "http://127.0.0.1:1"  # si algo se escapa, no llega a ningún lado
+import bot
+
+with open(os.path.join(AQUI, "ejemplos.json"), encoding="utf-8") as f:
+    EJEMPLOS = json.load(f)
+
+FALSO = r'''
+import json, os, sys
+modo = os.environ.get("FALSO_CLAUDE", "bien"); texto = sys.stdin.buffer.read().decode()
+with open(os.environ["TEMP" if os.name == "nt" else "HOME"] + "/llamadas_falso.txt", "a") as f:
+    f.write(json.dumps({"token": "METACULUS_TOKEN" in os.environ, "args": sys.argv[1:]}) + "\n")
+def fin(**k):
+    print(json.dumps({"type": "result", "subtype": "success", "is_error": False, "total_cost_usd": 0.12,
+                      "modelUsage": {"x": {"webSearchRequests": 0 if modo == "sin_buscar" else 3}}, **k})); sys.exit()
+if modo == "sin_credito": fin(is_error=True, total_cost_usd=0, result="Credit balance is too low")
+if modo == "tope": fin(subtype="error_max_budget_usd", is_error=True, total_cost_usd=0.51)
+if modo == "envenenada" and "cyclone" in texto: fin(is_error=True, total_cost_usd=0, result="error")
+if modo == "basura": fin(result="No sé.")
+if modo == "deforme": fin(result="```json\n{\"values\": [1], \"options\": 3, \"percentiles\": \"x\"}\n```")
+if modo == "fuera": fin(result="```json\n{\"probability\": 777, \"options\": {\"a\": 777}, \"values\": {\"777\": 777}, \"percentiles\": {\"1\": 777}}\n```")
+if modo == "texto": fin(result="```json\n{\"probability\": \"0.777\", \"options\": \"777\", \"values\": \"777\", \"percentiles\": 777}\n```")
+if modo == "polymarket": fin(result="Ver https://gamma-api.polymarket.com/x\n```json\n{\"probability\": 0.777}\n```")
+if modo == "cuotas" and "Do not look for betting odds" not in " ".join(sys.argv): fin(result="Kalshi da 77.7 %.\n```json\n{\"probability\": 0.777}\n```")
+if modo == "muere": sys.exit(1)
+if '"probability"' in texto: d = {"probability": 0.2}
+elif '"options"' in texto: d = {"options": {"Arsenal": 0.4, "Manchester City": 0.3, "Liverpool": 0.2, "Other": 0.1}}
+elif '"values"' in texto: d = {"values": {str(i): 0.06 for i in range(15)}, "above": 0.1}
+else: d = {"percentiles": dict(zip("1 5 10 20 30 40 50 60 70 80 90 95 99".split(), [3.6,3.8,3.9,4,4.05,4.1,4.15,4.2,4.25,4.3,4.4,4.5,4.8]))}
+fin(result="Razones.\n```json\n" + json.dumps(d) + "\n```")
+'''
+
+
+class Metaculus:
+    """Guarda lo que recibe y falla a pedido."""
+
+    def __init__(self, preguntas):
+        self.q = {p["id"]: json.loads(json.dumps(p)) for p in preguntas}
+        self.pronosticos, self.comentarios, self.falla = [], [], set()
+        yo = self
+
+        class H(http.server.BaseHTTPRequestHandler):
+            def log_message(self, *a):
+                pass
+
+            def dar(self, codigo, d):
+                b = json.dumps(d).encode()
+                try:
+                    self.send_response(codigo), self.send_header("Content-Length", str(len(b))), self.end_headers()
+                    self.wfile.write(b)
+                except OSError:
+                    pass
+
+            def do_GET(self):
+                if "caido" in yo.falla:
+                    return self.dar(503, {})
+                if self.headers["Authorization"] != "Token de-mentira":
+                    return self.dar(401, {"detail": "Invalid token."})
+                ruta = self.path.split("?")[0].strip("/").split("/")
+                posts = [{"id": 1000 + i, "question": dict(q)} for i, q in yo.q.items()]
+                if len(ruta) == 2 and "with_cp=true" not in self.path:  # como el servidor real (posts/serializers.py)
+                    for p in posts:
+                        p["question"].pop("my_forecasts", None)
+                if len(ruta) == 2:
+                    return self.dar(200, {"results": posts, "next": None})
+                self.dar(200, next(p for p in posts if p["id"] == int(ruta[2])))
+
+            def do_POST(self):
+                d = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+                if "caido" in yo.falla:
+                    return self.dar(503, {})
+                if "forecast" in self.path:
+                    if "rechaza" in yo.falla:
+                        return self.dar(400, {"error": "cdf 0.123"})
+                    if "corta_antes" in yo.falla:
+                        return self.dar(502, {})
+                    yo.pronosticos.append(d[0])
+                    yo.q[d[0]["question"]]["my_forecasts"]["latest"] = {"forecast_values": [1]}
+                    if "corta_despues" in yo.falla:  # lo guardó, pero la respuesta no llega
+                        time.sleep(2.5)
+                    return self.dar(201, {})
+                if "comentario" in yo.falla:
+                    return self.dar(500, {})
+                yo.comentarios.append(d)
+                self.dar(201, {"id": 1})
+
+        self.s = http.server.ThreadingHTTPServer(("127.0.0.1", 0), H)
+        self.url = f"http://127.0.0.1:{self.s.server_port}/api"
+        threading.Thread(target=self.s.serve_forever, daemon=True).start()
+
+
+class Corridas(unittest.TestCase):
+    def setUp(self):
+        self.t = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
+        self.addCleanup(self.t.cleanup)
+        self.falso = os.path.join(self.t.name, "falso.py")
+        with open(self.falso, "w", encoding="utf-8") as f:
+            f.write(FALSO)
+        self.m = Metaculus(EJEMPLOS)
+        self.addCleanup(self.m.s.shutdown)
+
+    def correr(self, falso="bien", **env):
+        base = {**os.environ, "METACULUS_API": self.m.url, "METACULUS_TOKEN": "de-mentira", "ANTHROPIC_API_KEY": "de-mentira",
+                "BOT_ESTADO": os.path.join(self.t.name, "estado.json"), "BOT_CLAUDE": json.dumps([sys.executable, self.falso]),
+                "FALSO_CLAUDE": falso, "TEMP": self.t.name, "HOME": self.t.name, **env}
+        r = subprocess.run([sys.executable, os.path.join(AQUI, "bot.py"), "correr", "--torneo", "x"], capture_output=True,
+                           env={k: v for k, v in base.items() if v is not None}, timeout=100)
+        self.salida = r.stdout.decode("utf-8") + r.stderr.decode("utf-8", "replace")
+        self.assertNotIn("Traceback", self.salida)
+        return r.returncode
+
+    def llamadas(self):
+        p = os.path.join(self.t.name, "llamadas_falso.txt")
+        if not os.path.exists(p):
+            return []
+        with open(p) as f:
+            return [json.loads(x) for x in f]
+
+    def estado(self):
+        with open(os.path.join(self.t.name, "estado.json"), encoding="utf-8") as f:
+            return json.load(f)
+
+    def poner_gasto(self, usd):
+        with open(os.path.join(self.t.name, "estado.json"), "w", encoding="utf-8") as f:
+            json.dump({"gasto": {bot.mes(): usd}, "preguntas": {}, "avisos": {}}, f)
+
+    def test_de_punta_a_punta_y_una_sola_vez(self):
+        self.assertEqual(self.correr(), 0, )
+        self.assertEqual(len(self.m.pronosticos), 4)
+        self.assertEqual(len(self.m.comentarios), 4)
+        self.assertTrue(all(c["is_private"] and c["included_forecast"] for c in self.m.comentarios))
+        self.assertAlmostEqual(self.estado()["gasto"][bot.mes()], 0.48)
+        self.assertFalse(any(l["token"] for l in self.llamadas()), "el agente vio la clave de Metaculus")
+        self.assertNotIn("0.2", self.salida.replace("0.20", ""), "el registro público muestra el pronóstico")
+        self.assertEqual(self.correr(), 0)
+        self.assertEqual((len(self.m.pronosticos), len(self.llamadas())), (4, 4))
+
+    def test_estado_perdido_no_repite(self):
+        self.correr()
+        os.remove(os.path.join(self.t.name, "estado.json"))
+        self.correr()
+        self.assertEqual((len(self.m.pronosticos), len(self.llamadas())), (4, 4))
+
+    def test_sin_dato_de_pronostico_previo_no_envia(self):
+        for q in self.m.q.values():
+            del q["my_forecasts"]
+        self.assertEqual(self.correr(), 1)
+        self.assertEqual((self.m.pronosticos, self.llamadas()), ([], []))
+
+    def test_falta_clave(self):
+        for nombre in ("METACULUS_TOKEN", "ANTHROPIC_API_KEY"):
+            self.assertEqual(self.correr(**{nombre: None}), 1)
+            self.assertIn("falta " + nombre, self.salida)
+        self.assertEqual(self.correr(ANTHROPIC_API_KEY=None), 0)  # segundo aviso del día: no manda otro correo
+        self.assertEqual((self.m.pronosticos, self.llamadas()), ([], []))
+
+    def test_clave_de_metaculus_equivocada(self):
+        self.assertEqual(self.correr(METACULUS_TOKEN="otra"), 1)
+        self.assertIn("401", self.salida)
+        self.assertEqual(self.llamadas(), [])
+
+    def test_tope_del_mes_frena_antes(self):
+        self.poner_gasto(88.8)  # entran dos: 88,80 y 88,92; la tercera pasaría de 90 con su reserva de 1
+        self.assertEqual(self.correr(), 1)
+        self.assertIn("tope del mes", self.salida)
+        self.assertEqual(len(self.llamadas()), 2)
+        self.assertLessEqual(self.estado()["gasto"][bot.mes()], 90)
+
+    def test_tope_propio_de_un_torneo(self):
+        cfg = {"tope_usd_por_mes": 90, "tope_usd_por_pregunta": 1, "topes_usd_por_mes_de_cada_torneo": {"minibench": 35}}
+        e = {"gasto": {}}
+        bot.anotar_gasto(e, bot.mes(), "minibench", 34.5)
+        self.assertIn("minibench", bot.tope_alcanzado(e, cfg, "minibench"))
+        self.assertIsNone(bot.tope_alcanzado(e, cfg, 33232))
+        bot.anotar_gasto(e, bot.mes(), 33232, 55)
+        self.assertEqual(bot.tope_alcanzado(e, cfg, 33232), bot.mes())
+
+    def test_avisa_si_se_pierde_una_pregunta(self):
+        for modo in ("basura", "deforme", "sin_buscar"):
+            with self.subTest(modo):
+                self.assertEqual(self.correr(modo), 0)  # queda otro intento
+                self.assertEqual(self.correr(modo), 1)
+                self.assertIn("se perdió", self.salida)
+                self.assertEqual(self.m.pronosticos, [])
+                os.remove(os.path.join(self.t.name, "estado.json"))
+
+    def test_avisa_el_silencio_y_los_60_dias(self):
+        self.m.q.clear()
+        self.assertEqual(self.correr(ULTIMO_COMMIT=str(int(time.time()))), 0)
+        e = self.estado()
+        e["ultimo_envio"] = "2026-01-01T00:00:00+00:00"
+        with open(os.path.join(self.t.name, "estado.json"), "w", encoding="utf-8") as f:
+            json.dump(e, f)
+        self.assertEqual(self.correr(), 1)
+        self.assertIn("no se envía ningún", self.salida)
+        self.assertEqual(self.correr(), 0)
+        self.assertEqual(self.correr(ULTIMO_COMMIT=str(int(time.time()) - 51 * 86400)), 1)
+        self.assertIn("60 días", self.salida)
+
+    def test_puntajes_y_revision_diaria(self):
+        base = next(iter(self.m.q.values()))
+        def q(i, estado, mio, notas=None, resolucion=None):
+            return {**base, "id": i, "status": estado, "resolution": resolucion, "question_weight": 0.7,
+                    "actual_resolve_time": "2027-02-03T10:00:00Z", "actual_close_time": "2027-01-30T10:00:00Z",
+                    "my_forecasts": {"latest": {"x": 1} if mio else None, "score_data": notas or {}}}
+        self.m.q = {f["id"]: f for f in [q(1, "resolved", True, {"spot_peer_score": 5.5}, "yes"), q(2, "resolved", False),
+            q(3, "resolved", True, None, "annulled"), q(4, "closed", True), q(5, "upcoming", False),
+            q(6, "resolved", True, {"spot_peer_archived_score": -3}, "no"), q(7, "resolved", True, None, "no")]}
+        env = {**os.environ, "METACULUS_API": self.m.url, "METACULUS_TOKEN": "de-mentira"}
+        r = subprocess.run([sys.executable, os.path.join(AQUI, "bot.py"), "puntajes", "--torneo", "x"], cwd=self.t.name,
+                           env=env, capture_output=True, timeout=60)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        with open(os.path.join(self.t.name, "puntajes-x.csv"), encoding="utf-8") as f:
+            filas = [x.strip().split(",") for x in f][1:]
+        self.assertEqual([(x[0], x[3], x[4]) for x in filas], [("1", "ok", "5.5"), ("2", "sin_pronostico", ""),
+            ("3", "anulada", ""), ("4", "pendiente", ""), ("6", "ok", "-3"), ("7", "sin_puntaje", "")])
+        self.assertEqual(filas[0][1:3] + filas[0][5:], ["2027-01-30", "2027-02-03", "0.7"])
+        self.m.q = {i: q(i, "resolved", True, {"spot_peer_score": -13}, "yes") for i in range(100, 145)}
+        salida = os.path.join(self.t.name, "salida.txt")
+        self.assertEqual(self.correr(GITHUB_OUTPUT=salida), 1)
+        self.assertIn("error de programa", self.salida)
+        self.assertTrue(os.path.exists(os.path.join(self.t.name, "resumen.json")) and os.path.exists(salida))
+        self.assertEqual(self.correr(), 0)  # una vez por día
+
+    def test_resumen_sin_pronosticos(self):
+        self.correr()
+        with open(os.path.join(self.t.name, "resumen.json"), encoding="utf-8") as f:
+            d = json.load(f)
+        self.assertEqual({r["torneo"] for r in d["preguntas"].values()}, {"x"})
+        self.assertAlmostEqual(d["gasto"][bot.mes() + " x"], 0.48)
+        self.assertNotIn("envio", json.dumps(d))
+
+    def test_avisa_costo_promedio_y_recordatorio(self):
+        self.m.q.clear()
+        cfg = {"recordatorios": {"2026-01-01": "Toca algo."}, "usd_promedio_para_avisar": 0.42, "torneos": []}
+        e = {"gasto": {}, "avisos": {}, "preguntas": {str(i): {"usd": 0.5} for i in range(40)}}
+        antes, bot.ESTADO = bot.ESTADO, os.path.join(self.t.name, "otro", "estado.json")
+        try:
+            self.assertEqual(bot.revision_diaria(e, cfg), 1)
+        finally:
+            bot.ESTADO = antes
+        self.assertEqual(set(e["avisos"]), {"recordatorio 2026-01-01", "costo"})
+
+    def test_un_torneo_no_tapa_a_otro(self):
+        """Uno envía bien; el otro cierra preguntas sin pronóstico; un tercero no existe. Tiene que avisar por los dos."""
+        def filas(t):
+            if t == "vacio":
+                return []
+            return [{"estado": "sin_pronostico" if t == "largo" and i < 3 else "pendiente", "cierra": "2026-12-20", "puntaje": ""}
+                    for i in range(20)]
+        cfg = {"recordatorios": {}, "usd_promedio_para_avisar": 1, "torneos": ["corto", "largo", "vacio"],
+               "puntaje_medio_para_buscar_un_error": -12, "primera_pregunta_a_mas_tardar": {"vacio": "2026-12-01"}}
+        e = {"gasto": {}, "avisos": {}, "preguntas": {}, "desde": {"corto": "2026-12-01", "largo": "2026-12-01"}}
+        antes, bot.ESTADO, bot_puntajes = bot.ESTADO, os.path.join(self.t.name, "otro2", "estado.json"), bot.puntajes
+        bot.puntajes = filas
+        try:
+            self.assertEqual(bot.revision_diaria(e, cfg), 1)
+        finally:
+            bot.ESTADO, bot.puntajes = antes, bot_puntajes
+        self.assertEqual(set(e["avisos"]), {"perdidas largo", "vacío vacio"})
+
+    def test_a_mano_nunca_verde_con_un_problema(self):
+        for _ in range(2):
+            self.assertEqual(self.correr(METACULUS_TOKEN=None, A_MANO="true"), 1)
+        self.assertEqual(self.correr(METACULUS_TOKEN=None), 0)
+
+    def test_el_registro_no_muestra_el_pronostico_en_los_errores(self):
+        for modo in ("fuera", "texto", "polymarket"):
+            self.correr(modo)
+            self.assertNotIn("777", self.salida)
+            self.assertEqual(self.m.pronosticos, [])
+            os.remove(os.path.join(self.t.name, "estado.json"))
+        self.m.falla.add("rechaza")
+        self.correr()
+        self.assertIn("cdf #.###", self.salida)
+
+    def test_avisa_si_arranca_sin_memoria(self):
+        self.assertEqual(self.correr(GITHUB_ACTIONS="true"), 1)
+        self.assertIn("sin memoria", self.salida)
+        self.assertEqual(len(self.m.pronosticos), 4)  # avisa, pero trabaja
+        self.assertEqual(self.correr(GITHUB_ACTIONS="true"), 0)
+
+    def test_a_mano_sin_ningun_envio_es_rojo(self):
+        self.assertEqual(self.correr("sin_buscar", A_MANO="true"), 1)
+        self.assertIn("no se envió ninguna", self.salida)
+
+    def test_un_torneo_que_falla_no_corta_la_revision(self):
+        def filas(t):
+            if t == "malo":
+                raise bot.Rechazo("400")
+            return [{"estado": "sin_pronostico", "cierra": "2026-12-20", "puntaje": ""}] * 5
+        cfg = {"recordatorios": {}, "usd_promedio_para_avisar": 1, "torneos": ["malo", "bueno"],
+               "puntaje_medio_para_buscar_un_error": -12, "primera_pregunta_a_mas_tardar": {}}
+        e = {"gasto": {}, "avisos": {}, "preguntas": {}, "desde": {"bueno": "2026-12-01"}}
+        antes, bot.ESTADO, bot_puntajes = bot.ESTADO, os.path.join(self.t.name, "otro3", "estado.json"), bot.puntajes
+        bot.puntajes = filas
+        try:
+            self.assertEqual(bot.revision_diaria(e, cfg), 1)
+            self.assertTrue(os.path.exists(os.path.join(self.t.name, "otro3", "resumen.json")))
+        finally:
+            bot.ESTADO, bot.puntajes = antes, bot_puntajes
+        self.assertEqual(set(e["avisos"]), {"perdidas bueno"})
+
+    def test_primero_lo_que_se_puntua_antes(self):
+        def en(m):
+            return (bot.ahora() + bot.dt.timedelta(minutes=m)).isoformat()
+        q = {"scheduled_close_time": en(100)}
+        self.assertAlmostEqual(bot.urgencia(q), 100, 0)
+        self.assertAlmostEqual(bot.urgencia({**q, "spot_scoring_time": en(30)}), 30, 0)
+        self.assertAlmostEqual(bot.urgencia({**q, "spot_scoring_time": en(-30)}), 100, 0)
+
+    def test_vedados_con_subdominios(self):
+        self.correr()
+        a = self.llamadas()[0]["args"]
+        for d in ("polymarket.com", "metaculus.com", "kalshi.com"):
+            self.assertIn(f"WebFetch(domain:{d})", a[a.index("--disallowedTools") + 1].split(","))
+            self.assertIn(f"WebFetch(domain:*.{d})", a[a.index("--disallowedTools") + 1].split(","))
+            for con_cuotas in (True, False):
+                self.assertIn(f'"{d}"', bot.consigna("2027-01-01", con_cuotas).split("blocked_domains to")[1].split("]")[0])
+
+    def test_un_descarte_por_veto_no_pierde_la_pregunta(self):
+        self.assertEqual(self.correr("cuotas"), 0)  # todo en la misma corrida: la segunda vez va sin buscar cuotas
+        self.assertEqual((len(self.m.pronosticos), len(self.llamadas())), (4, 8))
+        self.assertNotIn("77.7", self.salida)
+        self.assertAlmostEqual(self.estado()["gasto"][bot.mes()], 0.96)
+        self.assertEqual({(r["estado"], r["intentos"], r["vedadas"]) for r in self.estado()["preguntas"].values()}, {("enviado", 2, 1)})
+
+    def test_un_veto_suma_un_solo_intento(self):
+        self.assertEqual(self.correr("polymarket"), 0)
+        self.assertEqual({r["intentos"] for r in self.estado()["preguntas"].values()}, {2})  # le queda uno
+        self.assertEqual(self.correr("polymarket"), 1)
+        self.assertIn("se perdió", self.salida)
+        self.correr("polymarket")
+        self.assertEqual({r["intentos"] for r in self.estado()["preguntas"].values()}, {3})
+        self.assertEqual(self.m.pronosticos, [])
+
+    def test_el_reintento_por_veto_respeta_el_tope(self):
+        self.poner_gasto(88.7)  # entran 88,70, 88,82 y 88,94
+        self.assertEqual(self.correr("cuotas"), 1)
+        self.assertIn("tope del mes", self.salida)
+        self.assertLessEqual(self.estado()["gasto"][bot.mes()], 90)
+
+    def test_que_frena_el_veto(self):
+        q, sobre = EJEMPLOS[0], {**EJEMPLOS[0], "title": "Will Kalshi report more than 5% growth?"}
+        for texto in ("Ver https://gamma-api.polymarket.com/x", "según kalshi.com/markets", "Kalshi traders price a cut at 62%.",
+                      "Polymarket shows 0.62 for yes", "Polymarket: 41¢"):
+            with self.assertRaises(bot.Vedado, msg=texto):
+                bot.revisar_vetos(q, texto)
+        for texto in ("I did not use Polymarket or Kalshi. The bookmaker odds imply 62%.", "Futures imply 62%.\nNo Kalshi figure was used."):
+            bot.revisar_vetos(q, texto)
+        bot.revisar_vetos(sobre, "Kalshi said volume grew 40%, per Reuters.")
+        with self.assertRaises(bot.Vedado):
+            bot.revisar_vetos(sobre, "Kalshi grew 40% (https://kalshi.com/news)")
+
+    def test_tope_por_pregunta(self):
+        self.assertEqual(self.correr("tope"), 0)
+        self.assertEqual(self.correr("tope"), 1)
+        self.correr("tope")
+        self.assertEqual((len(self.llamadas()), self.m.pronosticos), (8, []))  # dos intentos por pregunta y basta
+        a = self.llamadas()[0]["args"]
+        self.assertEqual(a[a.index("--max-budget-usd") + 1], "1.0")
+
+    def test_sin_credito_corta_y_despues_sigue(self):
+        self.assertEqual(self.correr("sin_credito"), 1)
+        self.assertEqual((len(self.llamadas()), self.estado()["gasto"][bot.mes()]), (1, 0))
+        self.assertEqual(self.correr("muere"), 0)
+        self.correr()
+        self.assertEqual(len(self.m.pronosticos), 4)
+
+    def test_una_pregunta_problematica_no_traba_la_cola(self):
+        self.correr("envenenada"), self.correr("envenenada")
+        self.assertEqual({p["question"] for p in self.m.pronosticos}, {2, 3, 4})
+
+    def test_respuesta_sin_pronostico(self):
+        self.correr("basura")
+        self.assertEqual((self.m.pronosticos, self.m.comentarios), ([], []))
+
+    def test_metaculus_caido_no_gasta(self):
+        self.m.falla.add("caido")
+        self.assertEqual(self.correr(), 1)
+        self.assertIn("Metaculus no contesta", self.salida)
+        self.assertEqual(self.llamadas(), [])
+
+    def test_se_corta_antes_de_guardar(self):
+        self.m.falla.add("corta_antes")
+        self.assertEqual(self.correr(), 1)
+        self.m.falla.clear()
+        self.correr()
+        self.assertEqual((len(self.m.pronosticos), len(self.m.comentarios), len(self.llamadas())), (4, 4, 4))
+
+    def test_se_corta_despues_de_guardar(self):
+        self.m.falla.add("corta_despues")
+        self.correr()
+        self.m.falla.clear()
+        self.correr()
+        self.assertEqual((len(self.m.pronosticos), len(self.m.comentarios), len(self.llamadas())), (4, 4, 4))
+
+    def test_falla_el_comentario(self):
+        self.m.falla.add("comentario")
+        self.correr()
+        self.m.falla.clear()
+        self.correr()
+        self.assertEqual((len(self.m.pronosticos), len(self.m.comentarios), len(self.llamadas())), (4, 4, 4))
+
+    def test_rechazo_no_insiste_para_siempre(self):
+        self.m.falla.add("rechaza")
+        for _ in range(5):
+            self.correr()
+        self.assertEqual({r["estado"] for r in self.estado()["preguntas"].values()}, {"rechazada"})
+        self.assertFalse(any("envio" in r for r in self.estado()["preguntas"].values()))
+        self.assertEqual(len(self.llamadas()), 4)
+
+    def test_no_llega_al_cierre(self):
+        for q in self.m.q.values():
+            q["scheduled_close_time"] = "2020-01-01T00:00:00Z"
+        self.assertEqual(self.correr(), 0)
+        self.assertEqual(self.llamadas(), [])
+
+
+class Formatos(unittest.TestCase):
+    def test_distribuciones_al_azar(self):
+        import random
+        azar = random.Random(7)
+        for _ in range(600):
+            lo = azar.uniform(-50, 50)
+            ancho = 10 ** azar.uniform(-1, 5)
+            k = dict(min=lo, max=lo + ancho, cero=azar.choice([None, lo - ancho * azar.uniform(.001, 1)]),
+                     n=azar.choice([200, 200, 60, 100]), abre_min=azar.random() < .5, abre_max=azar.random() < .5)
+            c, s = azar.uniform(lo - .1 * ancho, lo + 1.1 * ancho), ancho * 10 ** azar.uniform(-4, 0)
+            v = sorted(c + s * azar.gauss(0, 1) for _ in bot.PERCENTILES)
+            try:
+                F = bot.cdf_por_percentiles(dict(zip(map(str, bot.PERCENTILES), v)), k)
+            except bot.Invalido as x:
+                self.assertIn("fuera", str(x))
+                continue
+            bot.revisar_cdf(F, k)
+
+    def test_mediana_en_su_lugar(self):
+        k = dict(min=0, max=100, cero=None, n=200, abre_min=True, abre_max=True)
+        F = bot.cdf_por_percentiles({str(p): 30 + p / 5 for p in bot.PERCENTILES}, k)
+        self.assertAlmostEqual(F[80], 0.5, delta=0.01)  # la mediana es 40
+
+    def test_respuestas_malas(self):
+        b, n, d, o = EJEMPLOS
+        buenos = {str(p): 4 + p / 100 for p in bot.PERCENTILES}
+        for q, r in [(b, {"probability": 20}), (b, {"probability": "0.2"}), (b, {}), (b, {"probability": float("nan")}),
+                     (o, {"options": {"Arsenal": 1}}), (o, {"options": {"Arsenal": 1, "Manchester City": 1, "Liverpool": 0, "Other": 0}}),
+                     (n, {"percentiles": {**buenos, "50": 1}}), (n, {"percentiles": {"50": 4}}), (n, {}),
+                     (n, {"percentiles": {p: v * 100 for p, v in buenos.items()}}), (d, {"values": {"0": 1}, "above": 0})]:
+            with self.assertRaises(bot.Invalido, msg=str(r)):
+                bot.armar_envio(q, r)
+
+    def test_binaria_recorta(self):
+        self.assertEqual(bot.armar_envio(EJEMPLOS[0], {"probability": 0.0})["probability_yes"], 0.01)
+
+
+def real():
+    m = Metaculus(EJEMPLOS[2:3])
+    with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as t:
+        env = {**os.environ, "METACULUS_API": m.url, "METACULUS_TOKEN": "de-mentira", "BOT_SESION_DEL_PLAN": "1",
+               "BOT_ESTADO": os.path.join(t, "estado.json")}
+        env.pop("ANTHROPIC_API_KEY", None)
+        for _ in range(2):
+            subprocess.run([sys.executable, os.path.join(AQUI, "bot.py"), "correr", "--torneo", "x"], env=env)
+    print(f"Metaculus de mentira recibió {len(m.pronosticos)} pronóstico y {len(m.comentarios)} comentario (se esperaba 1 y 1).")
+    return 0 if len(m.pronosticos) == len(m.comentarios) == 1 else 1
+
+
+if __name__ == "__main__":
+    if "--real" in sys.argv:
+        sys.exit(real())
+    pruebas = [p for grupo in unittest.defaultTestLoader.loadTestsFromModule(sys.modules["__main__"]) for p in grupo]
+
+    def una(p):
+        r = unittest.TestResult()
+        p.run(r)
+        return p.id().split(".")[-1], r.errors + r.failures
+
+    with concurrent.futures.ThreadPoolExecutor(5) as ex:
+        malas = [(n, m[0][1]) for n, m in ex.map(una, pruebas) if m]
+    for n, detalle in malas:
+        print(f"FALLA {n}\n{detalle}")
+    print(f"{len(pruebas) - len(malas)} de {len(pruebas)} pruebas bien.")
+    sys.exit(1 if malas else 0)

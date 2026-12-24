@@ -1,0 +1,4 @@
+estado/
+__pycache__/
+.env
+puntajes-*.csv

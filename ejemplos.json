@@ -1,0 +1,16 @@
+[
+ {"id": 1, "type": "binary", "status": "open", "title": "Will a named tropical cyclone make landfall in Australia between January 5 and January 25, 2027?",
+  "description": "The Australian cyclone season runs from November to April.", "resolution_criteria": "Resolves YES if the Australian Bureau of Meteorology reports that a named tropical cyclone crossed the Australian mainland or Tasmanian coast between January 5 and January 25, 2027 (UTC).", "fine_print": "Ex-tropical cyclones at the time of crossing do not count.",
+  "open_time": "2026-12-23T12:00:00Z", "scheduled_close_time": "2099-01-01T00:00:00Z", "scheduled_resolve_time": "2027-01-26T00:00:00Z", "my_forecasts": {"history": [], "latest": null}},
+ {"id": 2, "type": "numeric", "status": "open", "title": "What will be the 10-year US Treasury par yield on January 22, 2027?",
+  "description": "", "resolution_criteria": "Resolves to the 10-year value published by the US Treasury in its Daily Treasury Par Yield Curve Rates table for January 22, 2027.", "fine_print": "", "unit": "%",
+  "open_lower_bound": true, "open_upper_bound": true, "scaling": {"range_min": 3.0, "range_max": 6.0, "zero_point": null, "inbound_outcome_count": 200},
+  "open_time": "2026-12-23T12:00:00Z", "scheduled_close_time": "2099-01-01T00:00:00Z", "scheduled_resolve_time": "2027-01-23T00:00:00Z", "my_forecasts": {"history": [], "latest": null}},
+ {"id": 3, "type": "discrete", "status": "open", "title": "How many orbital launch attempts will SpaceX make between January 4 and January 17, 2027?",
+  "description": "", "resolution_criteria": "Resolves to the number of SpaceX orbital launch attempts between January 4 and January 17, 2027 (UTC), according to Wikipedia's list of 2027 spaceflights.", "fine_print": "", "unit": "launches",
+  "open_lower_bound": false, "open_upper_bound": true, "scaling": {"range_min": -0.5, "range_max": 14.5, "zero_point": null, "inbound_outcome_count": 15},
+  "open_time": "2026-12-23T12:00:00Z", "scheduled_close_time": "2099-01-01T00:00:00Z", "scheduled_resolve_time": "2027-01-18T00:00:00Z", "my_forecasts": {"history": [], "latest": null}},
+ {"id": 4, "type": "multiple_choice", "status": "open", "title": "Which team will be top of the English Premier League table at the end of January 24, 2027?",
+  "description": "", "resolution_criteria": "Resolves according to the official Premier League table at the end of January 24, 2027 (UTC).", "fine_print": "", "options": ["Arsenal", "Manchester City", "Liverpool", "Other"],
+  "open_time": "2026-12-23T12:00:00Z", "scheduled_close_time": "2099-01-01T00:00:00Z", "scheduled_resolve_time": "2027-01-25T00:00:00Z", "my_forecasts": {"history": [], "latest": null}}
+]
