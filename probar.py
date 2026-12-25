@@ -107,7 +107,8 @@ class Corridas(unittest.TestCase):
         self.addCleanup(self.m.s.shutdown)
 
     def correr(self, falso="bien", **env):
-        base = {**os.environ, "METACULUS_API": self.m.url, "METACULUS_TOKEN": "de-mentira", "ANTHROPIC_API_KEY": "de-mentira",
+        base = {**os.environ, "GITHUB_ACTIONS": None, "GITHUB_OUTPUT": None,  # que dé igual en una PC que en GitHub
+                "METACULUS_API": self.m.url, "METACULUS_TOKEN": "de-mentira", "ANTHROPIC_API_KEY": "de-mentira",
                 "BOT_ESTADO": os.path.join(self.t.name, "estado.json"), "BOT_CLAUDE": json.dumps([sys.executable, self.falso]),
                 "FALSO_CLAUDE": falso, "TEMP": self.t.name, "HOME": self.t.name, **env}
         r = subprocess.run([sys.executable, os.path.join(AQUI, "bot.py"), "correr", "--torneo", "x"], capture_output=True,
