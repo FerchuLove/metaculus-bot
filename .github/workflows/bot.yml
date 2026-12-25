@@ -21,8 +21,8 @@ concurrency:           # nunca dos corridas a la vez: es parte de no enviar dos 
   cancel-in-progress: false
 jobs:
   bot:
-    # Lo que lanza el reloj no hace nada hasta que exista la variable ENCENDIDO con el valor si (o sí)
-    if: inputs.origen != 'reloj' || vars.ENCENDIDO == 'si' || vars.ENCENDIDO == 'sí'
+    # Los torneos, con puntaje, no se tocan hasta que exista la variable ENCENDIDO con el valor si (o sí): ni el reloj ni a mano
+    if: inputs.modo != 'torneos' || vars.ENCENDIDO == 'si' || vars.ENCENDIDO == 'sí'
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     steps:
@@ -56,8 +56,17 @@ jobs:
       # GitHub manda el correo de falla a quien lanzó la corrida, y al reloj no le llega: se avisa con una incidencia
       - name: Avisar
         if: failure() && (inputs.origen == 'reloj' || inputs.modo == 'aviso')
-        run: gh issue create --title "Aviso del bot" --body "@$GITHUB_REPOSITORY_OWNER, una corrida pide que la mires (línea AVISO del paso Pronosticar) $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
+        run: |
+          titulo="Aviso del bot"
+          if [ "$AVISO" != si ] && [ "$MODO" != aviso ]; then  # no llegó a avisar el programa, que es el que cuida no repetirse
+            titulo="El bot se cortó"
+            ultima=$(gh issue list --state all --limit 100 --json title,createdAt --jq "[.[] | select(.title == \"$titulo\" and now - (.createdAt | fromdate) < 86400)] | length" || true)
+            if [ "${ultima:-0}" != 0 ]; then exit 0; fi
+          fi
+          gh issue create --title "$titulo" --body "@$GITHUB_REPOSITORY_OWNER, una corrida pide que la mires (línea AVISO del paso Pronosticar o, si no hay, el paso en rojo) $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
         env:
+          AVISO: ${{ steps.bot.outputs.aviso }}
+          MODO: ${{ inputs.modo }}
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
       # Copia diaria del gasto (sin pronósticos): el caché se borra si el bot queda apagado una semana

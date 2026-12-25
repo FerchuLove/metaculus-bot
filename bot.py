@@ -18,6 +18,7 @@ PAUSA = 0 if ES_ENSAYO else 2
 TIPOS = ("binary", "multiple_choice", "numeric", "discrete")
 PERCENTILES = (1, 5, 10, 20, 30, 40, 50, 60, 70, 80, 90, 95, 99)
 MAX_VALORES_DISCRETOS = 40
+SEGUNDOS_POR_PREGUNTA = int(os.environ.get("BOT_ESPERA", 600)) if ES_ENSAYO else 600  # la más lenta medida tardó 363
 MINUTOS_POR_CORRIDA = 40  # el workflow corta a los 60; una pregunta tarda hasta 10
 SITIOS_VEDADOS = ("metaculus.com", "polymarket.com", "kalshi.com")
 
@@ -31,7 +32,11 @@ class Rechazo(Exception):
 
 
 class SinIA(Exception):
-    """Clave inválida, crédito agotado o servicio caído: no sirve seguir preguntando."""
+    """Clave inválida, crédito agotado o servicio caído: no sirve seguir preguntando. usd es None si no se supo el gasto."""
+
+    def __init__(self, texto, usd=None):
+        super().__init__(texto)
+        self.usd = usd
 
 
 class SinBusqueda(Exception):
@@ -70,9 +75,11 @@ def mes():
     return ahora().strftime("%Y-%m")
 
 
-def anotar_gasto(e, m, torneo, usd):
+def anotar_gasto(e, m, torneo, usd, supuesto=0):
+    """supuesto: la parte que se cuenta por las dudas, porque la IA no informó cuánto costó."""
     for clave in (m, f"{m} {torneo}"):
-        e["gasto"][clave] = round(e["gasto"].get(clave, 0) + usd, 6)
+        for cuenta, monto in ((e["gasto"], usd), (e.setdefault("supuesto", {}), supuesto)):
+            cuenta[clave] = round(cuenta.get(clave, 0) + monto, 6)
 
 
 def tope_alcanzado(e, cfg, torneo):
@@ -319,6 +326,7 @@ def entorno(config_aparte):
     env = {k: v for k, v in os.environ.items() if k.upper() in deja}
     if env.get("ANTHROPIC_API_KEY"):  # con clave, la sesión del plan ni se ve: nunca se usa una por otra
         env["CLAUDE_CONFIG_DIR"] = config_aparte
+    env["CLAUDE_CODE_DISABLE_FILE_MENTIONS"] = "1"  # un «@ruta» en el texto de una pregunta no abre archivos
     return env
 
 
@@ -326,7 +334,7 @@ def preguntar(q, cfg, con_cuotas=True):
     """Una corrida del agente. Devuelve (texto, usd); usd es None si no se pudo saber."""
     cmd = json.loads(os.environ["BOT_CLAUDE"]) if ES_ENSAYO and "BOT_CLAUDE" in os.environ else [shutil.which("claude")]
     if not cmd[0]:
-        raise SinIA("no está instalado el cliente de Claude (claude)")
+        raise SinIA("no está instalado el cliente de Claude (claude)", 0)
     cmd += ["-p", "--model", cfg["modelo"], "--effort", cfg["esfuerzo"],
             "--system-prompt", consigna(ahora().strftime("%Y-%m-%d"), con_cuotas),
             "--tools", "WebSearch,WebFetch", "--allowedTools", "WebSearch,WebFetch",
@@ -336,9 +344,10 @@ def preguntar(q, cfg, con_cuotas=True):
     with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as vacio, \
             tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as aparte:
         try:
-            r = subprocess.run(cmd, input=pedido(q).encode(), capture_output=True, cwd=vacio, env=entorno(aparte), timeout=600)
-        except subprocess.TimeoutExpired:
-            return "", None
+            r = subprocess.run(cmd, input=pedido(q).encode(), capture_output=True, cwd=vacio, env=entorno(aparte),
+                               timeout=SEGUNDOS_POR_PREGUNTA)
+        except subprocess.TimeoutExpired:  # colgada: seguir con otra gastaría también sus intentos
+            raise SinIA("no contestó a tiempo")
     try:
         d = json.loads(r.stdout.decode("utf-8", "replace"))
         d = d[-1] if isinstance(d, list) else d
@@ -348,9 +357,7 @@ def preguntar(q, cfg, con_cuotas=True):
     if d.get("subtype") in ("error_max_budget_usd", "error_max_turns"):
         return "", usd
     if d.get("is_error"):
-        x = SinIA(str(d.get("result") or d.get("errors") or d.get("subtype"))[:300])
-        x.usd = usd
-        raise x
+        raise SinIA(str(d.get("result") or d.get("errors") or d.get("subtype"))[:300], usd)
     if not sum(u.get("webSearchRequests") or 0 for u in (d.get("modelUsage") or {}).values()):
         raise SinBusqueda(usd)
     return d.get("result") or "", usd
@@ -487,7 +494,7 @@ def pronosticar(q, cfg, con_cuotas=True):
     except SinBusqueda as x:
         return None, "contestó sin buscar en internet", x.args[0]
     if not texto:
-        return None, "llegó al tope de gasto o de tiempo sin contestar", usd
+        return None, "llegó al tope de gasto sin contestar", usd
     try:
         revisar_vetos(q, texto)
         d = leer_json(texto)
@@ -505,6 +512,12 @@ def pronosticar(q, cfg, con_cuotas=True):
 def clave_real(nombre):
     v = os.environ.get(nombre, "").strip()
     return bool(v) and v not in ("1234567890", "REPLACE_ME", "your-token-here", "your-api-key-here")
+
+
+def decirle_a_github(linea):
+    if os.environ.get("GITHUB_OUTPUT"):
+        with open(os.environ["GITHUB_OUTPUT"], "a") as f:
+            f.write(linea + "\n")
 
 
 def revision_diaria(e, cfg):
@@ -544,13 +557,11 @@ def revision_diaria(e, cfg):
                                                 "programa (unidades, distribución). Avisale a Claude.", cada_dias=7)
     if not falta:
         e["revision"] = hoy
-    resumen = {"fecha": hoy, "gasto": e["gasto"], "preguntas": {
+    resumen = {"fecha": hoy, "gasto": e["gasto"], "supuesto": e.get("supuesto", {}), "preguntas": {
         i: {c: r.get(c) for c in ("torneo", "estado", "usd", "intentos", "vedadas", "hora")} for i, r in e["preguntas"].items()}}
     with open(os.path.join(os.path.dirname(ESTADO), "resumen.json"), "w", encoding="utf-8") as f:
         json.dump(resumen, f, indent=1)
-    if os.environ.get("GITHUB_OUTPUT"):
-        with open(os.environ["GITHUB_OUTPUT"], "a") as f:
-            f.write("resumen=si\n")
+    decirle_a_github("resumen=si")
     return codigo
 
 
@@ -589,6 +600,8 @@ def correr(cfg):
             enviadas += fin == "enviado"
             if fin == "cerro_antes":
                 codigo |= avisar(e, "cerró", f"pregunta {qid}: cerró antes de poder enviarla.")
+            if fin == "sin_comentario":
+                codigo |= avisar(e, "comentario", f"pregunta {qid}: el pronóstico llegó, pero su comentario no, y es obligatorio.")
         except NoContesta as x:
             codigo |= avisar(e, "metaculus", f"pregunta {qid}: Metaculus no contesta ({x}). El pronóstico queda guardado.")
         except Rechazo as x:
@@ -599,7 +612,9 @@ def correr(cfg):
                 r.pop("envio", None), r.pop("comentario", None)
             codigo |= avisar(e, "rechazo", f"pregunta {qid}: Metaculus no lo aceptó ({x}).")
 
-    for qid in [i for i, r in e["preguntas"].items() if r["estado"] in ("listo", "falta_comentario")]:
+    # Solo lo pendiente de los torneos de esta corrida: un ensayo no manda nada a uno con puntaje.
+    for qid in [i for i, r in e["preguntas"].items()
+                if r["estado"] in ("listo", "falta_comentario") and r["torneo"] in map(str, cfg["torneos"])]:
         mandar(qid)
 
     cola, vistas = [], set()
@@ -635,8 +650,10 @@ def correr(cfg):
             print("Se acabó el tiempo de esta corrida; el resto queda para la próxima.")
             break
         if tope := tope_alcanzado(e, cfg, torneo):
-            codigo |= avisar(e, "tope " + tope, f"tope del mes ({tope}): van USD {e['gasto'].get(tope, 0):.2f}. "
-                                                "Se frena antes de gastar más.")
+            supuesto = e.get("supuesto", {}).get(tope, 0)
+            codigo |= avisar(e, "tope " + tope, f"tope del mes ({tope}): van USD {e['gasto'].get(tope, 0):.2f}"
+                             + (f", de los que {supuesto:.2f} son supuestos: la IA falló sin decir cuánto gastó" if supuesto else "")
+                             + ". Se frena antes de gastar más.")
             continue
         if minutos_utiles(q) < cfg["minutos_minimos_antes_del_cierre"]:
             continue  # se hizo tarde mientras se pronosticaban las anteriores
@@ -644,19 +661,24 @@ def correr(cfg):
         r = e["preguntas"].setdefault(qid, {"post": post, "torneo": str(torneo), "estado": "sin_respuesta", "intentos": 0, "usd": 0})
         r["intentos"] += 1
         # Se anota el tope antes de preguntar: si este programa se corta, el gasto queda contado de más, no de menos.
-        # Si el que muere es el cliente, sin decir cuánto gastó, se anota 0: eso lo contiene el tope del workspace.
-        anotar_gasto(e, m, torneo, reserva)
+        # Lo mismo si el que muere es el cliente, sin decir cuánto gastó.
+        anotar_gasto(e, m, torneo, reserva, reserva)
         guardar_estado(e)
         try:
             envio, texto, usd = pronosticar(q, cfg, not r.get("vedadas"))
         except SinIA as x:
-            r["intentos"] -= 1
+            costo = reserva if x.usd is None else x.usd
+            anotar_gasto(e, m, torneo, costo - reserva, 0 if x.usd is None else -reserva)
+            r["usd"] = round(r["usd"] + costo, 4)
             r["fallas_ia"] = r.get("fallas_ia", 0) + 1
-            anotar_gasto(e, m, torneo, (getattr(x, "usd", 0) or 0) - reserva)
+            if not costo:  # el intento se devuelve solo si se sabe que no costó: si no, se repetiría pagando cada media hora
+                r["intentos"] -= 1
             codigo |= avisar(e, "ia", f"la IA no está disponible ({x}). Se corta esta corrida.")
+            if r["intentos"] >= intentos_que_tiene(r, cfg):
+                codigo |= avisar(e, "perdida", f"pregunta {qid}: se perdió después de {r['intentos']} intentos que fallaron y costaron.")
             break
         costo = reserva if usd is None else usd
-        anotar_gasto(e, m, torneo, costo - reserva)
+        anotar_gasto(e, m, torneo, costo - reserva, 0 if usd is None else -reserva)
         r["usd"] = round(r["usd"] + costo, 4)
         r["hora"] = ahora().isoformat(timespec="seconds")
         hechas += 1
@@ -730,4 +752,7 @@ def main():
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    codigo = main()
+    if codigo:  # falla avisada, que ya cuida no repetirse; si el programa se corta antes de llegar acá, lo cuida bot.yml
+        decirle_a_github("aviso=si")
+    sys.exit(codigo)

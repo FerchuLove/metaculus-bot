@@ -3,7 +3,7 @@
   python probar.py         todas las pruebas (segundos, no gasta nada)
   python probar.py --real  una vuelta entera con el Claude de verdad contra el Metaculus de mentira
 """
-import concurrent.futures, http.server, json, os, subprocess, sys, tempfile, threading, time, unittest
+import concurrent.futures, http.server, json, os, re, subprocess, sys, tempfile, threading, time, unittest
 
 AQUI = os.path.dirname(os.path.abspath(__file__))
 os.environ["METACULUS_API"] = "http://127.0.0.1:1"  # si algo se escapa, no llega a ningún lado
@@ -15,15 +15,18 @@ with open(os.path.join(AQUI, "config.json"), encoding="utf-8") as f:
     CFG = json.load(f)
 
 FALSO = r'''
-import json, os, sys
+import json, os, sys, time
 modo = os.environ.get("FALSO_CLAUDE", "bien"); texto = sys.stdin.buffer.read().decode()
 with open(os.environ["TEMP" if os.name == "nt" else "HOME"] + "/llamadas_falso.txt", "a") as f:
-    f.write(json.dumps({"token": "METACULUS_TOKEN" in os.environ, "args": sys.argv[1:]}) + "\n")
+    f.write(json.dumps({"token": "METACULUS_TOKEN" in os.environ, "menciones": os.environ.get("CLAUDE_CODE_DISABLE_FILE_MENTIONS"), "args": sys.argv[1:]}) + "\n")
 def fin(**k):
     print(json.dumps({"type": "result", "subtype": "success", "is_error": False, "total_cost_usd": 0.12,
                       "modelUsage": {"x": {"webSearchRequests": 0 if modo == "sin_buscar" else 3}}, **k})); sys.exit()
 if modo == "sin_credito": fin(is_error=True, total_cost_usd=0, result="Credit balance is too low")
 if modo == "tope": fin(subtype="error_max_budget_usd", is_error=True, total_cost_usd=0.51)
+if modo == "cobra" and "cyclone" in texto: fin(is_error=True, total_cost_usd=0.5, result="overloaded")
+if modo == "cuelga": time.sleep(20)
+if modo == "muere_siempre" and "cyclone" in texto: sys.exit(1)
 if modo == "envenenada" and "cyclone" in texto: fin(is_error=True, total_cost_usd=0, result="error")
 if modo == "basura": fin(result="No sé.")
 if modo == "deforme": fin(result="```json\n{\"values\": [1], \"options\": 3, \"percentiles\": \"x\"}\n```")
@@ -409,6 +412,88 @@ class Corridas(unittest.TestCase):
     def test_una_pregunta_problematica_no_traba_la_cola(self):
         self.correr("envenenada"), self.correr("envenenada")
         self.assertEqual({p["question"] for p in self.m.pronosticos}, {2, 3, 4})
+
+    def test_una_falla_que_cobra_no_se_repite_sin_fin(self):
+        tope = CFG["tope_usd_por_pregunta"]
+        for falso, costo in (("cobra", 0.5), ("muere_siempre", tope)):  # si no se sabe cuánto costó, cuenta el máximo
+            with self.subTest(falso):
+                self.setUp()
+                self.m.q = {i: q for i, q in self.m.q.items() if "cyclone" in json.dumps(q)}
+                self.assertEqual(len(self.m.q), 1)
+                for _ in range(6):
+                    self.correr(falso)
+                self.assertEqual(len(self.llamadas()), CFG["max_intentos_por_pregunta"])
+                self.assertAlmostEqual(self.estado()["gasto"][bot.mes()], costo * CFG["max_intentos_por_pregunta"])
+                self.assertIn("perdida", self.estado()["avisos"])
+
+    def test_una_ia_colgada_no_arrastra_a_las_demas(self):
+        self.assertEqual(self.correr("cuelga", BOT_ESPERA="3"), 1)
+        self.assertEqual(len(self.llamadas()), 1)
+        self.correr()
+        self.assertEqual(len(self.m.pronosticos), 4)
+
+    def test_el_tope_dice_cuanto_es_supuesto(self):
+        tope = CFG["tope_usd_por_pregunta"]
+        self.m.q = {i: q for i, q in self.m.q.items() if "cyclone" in json.dumps(q)}
+        self.poner_gasto(CFG["tope_usd_por_mes"] - tope)
+        self.correr("muere_siempre")
+        self.assertEqual(self.estado()["supuesto"][bot.mes()], tope)
+        self.correr()
+        self.assertIn(f"de los que {tope:.2f} son supuestos", self.salida)
+        self.poner_gasto(CFG["tope_usd_por_mes"])
+        self.correr()
+        self.assertNotIn("supuestos", self.salida)
+
+    def test_un_ensayo_no_manda_lo_pendiente_de_otro_torneo(self):
+        self.m.falla.add("corta_antes")
+        self.correr()
+        self.m.falla.clear()
+        e = self.estado()
+        pendientes = [i for i, r in e["preguntas"].items() if r["estado"] == "listo"]
+        self.assertEqual(len(pendientes), 4)
+        for i in pendientes[:2]:
+            e["preguntas"][i]["torneo"] = "33232"
+        with open(os.path.join(self.t.name, "estado.json"), "w", encoding="utf-8") as f:
+            json.dump(e, f)
+        self.correr()
+        self.assertEqual({str(p["question"]) for p in self.m.pronosticos}, set(pendientes[2:]))
+
+    def test_perder_un_comentario_avisa(self):
+        self.m.falla.add("comentario")
+        for _ in range(6):
+            self.correr()
+        self.assertIn("comentario", self.estado()["avisos"])
+        self.assertEqual(len(self.m.pronosticos), 4)
+
+    def test_solo_una_falla_avisada_se_lo_dice_a_github(self):
+        salida = os.path.join(self.t.name, "salida.txt")
+        for falso, hay in (("sin_credito", True), ("bien", False)):
+            with self.subTest(falso):
+                open(salida, "w").close()
+                self.correr(falso, GITHUB_OUTPUT=salida)
+                with open(salida) as f:
+                    self.assertEqual("aviso=si" in f.read(), hay)
+
+    def test_la_llave_frena_los_torneos_tambien_a_mano(self):
+        with open(os.path.join(AQUI, ".github", "workflows", "bot.yml"), encoding="utf-8") as f:
+            regla = re.search(r"\njobs:\n  bot:\n(?: +#.*\n)*    if: (.+)\n", f.read()).group(1)
+        for a, b in (("||", " or "), ("&&", " and "), ("inputs.modo", "modo"), ("inputs.origen", "origen"), ("vars.ENCENDIDO", "llave")):
+            regla = regla.replace(a, b)
+        for modo in ("ensayo", "torneos", "puntajes", "aviso"):
+            for llave in ("", "no", "prueba", "si", "sí"):
+                for origen in ("", "reloj"):
+                    corre = bool(eval(regla, {"__builtins__": {}}, {"modo": modo, "llave": llave, "origen": origen}))
+                    self.assertEqual(corre, modo != "torneos" or llave in ("si", "sí"), (modo, llave, origen))
+
+    def test_el_agente_solo_puede_buscar_y_leer(self):
+        self.correr()
+        for llamada in self.llamadas():
+            a = llamada["args"]
+            for opcion in ("--tools", "--allowedTools"):
+                self.assertEqual(a[a.index(opcion) + 1], "WebSearch,WebFetch")
+            for opcion in ("--restricted", "--strict-mcp-config", "--disable-slash-commands"):
+                self.assertIn(opcion, a)
+            self.assertEqual(llamada["menciones"], "1")
 
     def test_respuesta_sin_pronostico(self):
         self.correr("basura")
