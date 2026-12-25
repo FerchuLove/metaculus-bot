@@ -11,6 +11,8 @@ import bot
 
 with open(os.path.join(AQUI, "ejemplos.json"), encoding="utf-8") as f:
     EJEMPLOS = json.load(f)
+with open(os.path.join(AQUI, "config.json"), encoding="utf-8") as f:
+    CFG = json.load(f)
 
 FALSO = r'''
 import json, os, sys
@@ -168,7 +170,7 @@ class Corridas(unittest.TestCase):
         self.assertEqual(self.llamadas(), [])
 
     def test_tope_del_mes_frena_antes(self):
-        self.poner_gasto(88.8)  # entran dos: 88,80 y 88,92; la tercera pasaría de 90 con su reserva de 1
+        self.poner_gasto(90 - CFG["tope_usd_por_pregunta"] - 0.2)  # entran dos de 0,12; la tercera pasaría de 90 con su reserva
         self.assertEqual(self.correr(), 1)
         self.assertIn("tope del mes", self.salida)
         self.assertEqual(len(self.llamadas()), 2)
@@ -309,13 +311,42 @@ class Corridas(unittest.TestCase):
             bot.ESTADO, bot.puntajes = antes, bot_puntajes
         self.assertEqual(set(e["avisos"]), {"perdidas bueno"})
 
+    def test_avisa_una_racha_y_lo_que_llega_tarde(self):
+        dia = lambda atras: (bot.ahora() - bot.dt.timedelta(days=atras)).strftime("%Y-%m-%d")
+        fila = lambda estado, atras: {"estado": estado, "cierra": dia(atras), "dia": dia(atras), "puntaje": 1 if estado == "ok" else ""}
+        bien = [fila("ok", 30)] * 300
+        casos = {"racha": (bien + [fila("sin_pronostico", 3)] * 3, True), "tarde": ([fila("sin_puntaje", 3)] * 3 + bien[:15], True),
+                 "sueltas": (bien + [fila("sin_pronostico", 3)] * 2, False), "sin nota todavía": ([fila("sin_puntaje", 0)] * 9, False),
+                 "racha vieja, ya diluida": ([fila("sin_pronostico", 40)] * 9 + bien, False),
+                 "goteo": ([fila("sin_pronostico", 40)] * 40 + bien, True)}
+        cfg = {"recordatorios": {}, "usd_promedio_para_avisar": 1, "torneos": ["x"], "puntaje_medio_para_buscar_un_error": -12,
+               "primera_pregunta_a_mas_tardar": {}}
+        antes = bot.ESTADO, bot.puntajes
+        bot.ESTADO = os.path.join(self.t.name, "e", "estado.json")
+        os.makedirs(os.path.dirname(bot.ESTADO))
+        try:
+            for nombre, (filas, avisa) in casos.items():
+                with self.subTest(nombre):
+                    bot.puntajes = lambda t: filas
+                    e = {"gasto": {}, "preguntas": {}, "avisos": {}, "desde": {"x": dia(60)}}
+                    self.assertEqual(bot.revision_diaria(e, cfg), int(avisa))
+                    self.assertEqual(set(e["avisos"]), {"perdidas x"} if avisa else set())
+        finally:
+            bot.ESTADO, bot.puntajes = antes
+
+    def test_pasada_la_hora_de_puntuar_no_gasta(self):
+        for q in self.m.q.values():
+            q["spot_scoring_time"] = (bot.ahora() - bot.dt.timedelta(minutes=1)).isoformat()
+        self.assertEqual(self.correr(), 0)
+        self.assertEqual((self.llamadas(), self.m.pronosticos), ([], []))
+
     def test_primero_lo_que_se_puntua_antes(self):
         def en(m):
             return (bot.ahora() + bot.dt.timedelta(minutes=m)).isoformat()
         q = {"scheduled_close_time": en(100)}
-        self.assertAlmostEqual(bot.urgencia(q), 100, 0)
-        self.assertAlmostEqual(bot.urgencia({**q, "spot_scoring_time": en(30)}), 30, 0)
-        self.assertAlmostEqual(bot.urgencia({**q, "spot_scoring_time": en(-30)}), 100, 0)
+        self.assertAlmostEqual(bot.minutos_utiles(q), 100, 0)
+        self.assertAlmostEqual(bot.minutos_utiles({**q, "spot_scoring_time": en(30)}), 30, 0)
+        self.assertAlmostEqual(bot.minutos_utiles({**q, "spot_scoring_time": en(-30)}), -30, 0)
 
     def test_vedados_con_subdominios(self):
         self.correr()
@@ -366,7 +397,7 @@ class Corridas(unittest.TestCase):
         self.correr("tope")
         self.assertEqual((len(self.llamadas()), self.m.pronosticos), (8, []))  # dos intentos por pregunta y basta
         a = self.llamadas()[0]["args"]
-        self.assertEqual(a[a.index("--max-budget-usd") + 1], "1.0")
+        self.assertEqual(a[a.index("--max-budget-usd") + 1], str(CFG["tope_usd_por_pregunta"]))
 
     def test_sin_credito_corta_y_despues_sigue(self):
         self.assertEqual(self.correr("sin_credito"), 1)

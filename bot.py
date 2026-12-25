@@ -135,16 +135,11 @@ def ya_pronosticada(q):
     return bool((q["my_forecasts"] or {}).get("latest"))
 
 
-def minutos_al_cierre(q):
-    cierre = q.get("actual_close_time") or q["scheduled_close_time"]
-    return (dt.datetime.fromisoformat(cierre.replace("Z", "+00:00")) - ahora()).total_seconds() / 60
-
-
-def urgencia(q):
-    """Minutos hasta que se toma el puntaje, que puede ser antes del cierre; si ya pasó, hasta el cierre."""
-    hora, cierre = q.get("spot_scoring_time"), minutos_al_cierre(q)
-    falta = (dt.datetime.fromisoformat(hora.replace("Z", "+00:00")) - ahora()).total_seconds() / 60 if hora else cierre
-    return min(falta, cierre) if falta > 0 else cierre
+def minutos_utiles(q):
+    """Minutos hasta el cierre o hasta que se toma el puntaje, lo que venga antes. Lo que llega después de esa hora
+    vale 0 (scoring/score_math.py de Metaculus): no se paga por preguntarlo."""
+    horas = [q.get("actual_close_time") or q["scheduled_close_time"], q.get("spot_scoring_time")]
+    return min((dt.datetime.fromisoformat(h.replace("Z", "+00:00")) - ahora()).total_seconds() / 60 for h in horas if h)
 
 
 def preguntas(torneo, **filtros):
@@ -532,11 +527,15 @@ def revision_diaria(e, cfg):
             falta |= isinstance(x, NoContesta)
             continue
         notas = [float(f["puntaje"]) for f in filas if f["estado"] == "ok"]
-        cerradas = [f for f in filas if f["estado"] != "abierta" and f["cierra"] > e["desde"].get(str(t), hoy)]
-        perdidas = sum(f["estado"] == "sin_pronostico" for f in cerradas)
-        if perdidas >= 3 and perdidas > 0.1 * len(cerradas):
-            codigo |= avisar(e, f"perdidas {t}", f"torneo {t}: cerraron {perdidas} de {len(cerradas)} preguntas sin pronóstico. "
-                                                 "Avisale a Claude.", cada_dias=3)
+        cerradas = sorted((f for f in filas if f["estado"] != "abierta" and f["cierra"] > e["desde"].get(str(t), hoy)),
+                          key=lambda f: f["cierra"])
+        for grupo in (cerradas[-20:], cerradas):  # las últimas, aparte: con muchas buenas atrás, el total tapa una racha
+            sin = sum(f["estado"] == "sin_pronostico" for f in grupo)
+            tarde = sum(f["estado"] == "sin_puntaje" and f["dia"] < hoy for f in grupo)  # la de hoy puede no tener nota todavía
+            if sin + tarde >= 3 and sin + tarde > 0.1 * len(grupo):
+                codigo |= avisar(e, f"perdidas {t}", f"torneo {t}: de las últimas {len(grupo)} preguntas cerradas, {sin} quedaron sin "
+                                                     f"pronóstico y {tarde} sin puntaje, por llegar tarde. Avisale a Claude.", cada_dias=3)
+                break
         if not filas and hoy >= cfg["primera_pregunta_a_mas_tardar"].get(str(t), "9999"):
             codigo |= avisar(e, f"vacío {t}", f"el torneo {t} ya tendría que haber empezado y no tiene ninguna pregunta: puede "
                                               "haber cambiado de número. Avisale a Claude.", cada_dias=3)
@@ -615,9 +614,9 @@ def correr(cfg):
             continue
         print(f"torneo {t}: {len(abiertas)} abiertas")
         e.setdefault("desde", {}).setdefault(str(t), ahora().strftime("%Y-%m-%d"))
-        for post, q in sorted(abiertas, key=lambda a: urgencia(a[1])):
+        for post, q in sorted(abiertas, key=lambda a: minutos_utiles(a[1])):
             r = e["preguntas"].get(str(q["id"]))
-            if q["id"] in vistas or minutos_al_cierre(q) < cfg["minutos_minimos_antes_del_cierre"]:
+            if q["id"] in vistas or minutos_utiles(q) < cfg["minutos_minimos_antes_del_cierre"]:
                 continue
             if r and (r["estado"] != "sin_respuesta" or r["intentos"] >= intentos_que_tiene(r, cfg)):
                 continue
@@ -639,7 +638,7 @@ def correr(cfg):
             codigo |= avisar(e, "tope " + tope, f"tope del mes ({tope}): van USD {e['gasto'].get(tope, 0):.2f}. "
                                                 "Se frena antes de gastar más.")
             continue
-        if minutos_al_cierre(q) < cfg["minutos_minimos_antes_del_cierre"]:
+        if minutos_utiles(q) < cfg["minutos_minimos_antes_del_cierre"]:
             continue  # se hizo tarde mientras se pronosticaban las anteriores
         qid, m, reserva = str(q["id"]), mes(), cfg["tope_usd_por_pregunta"]
         r = e["preguntas"].setdefault(qid, {"post": post, "torneo": str(torneo), "estado": "sin_respuesta", "intentos": 0, "usd": 0})

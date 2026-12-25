@@ -1,0 +1,37 @@
+name: reloj
+# Lanza el bot cada media hora sin depender del horario de GitHub, que saltea casi todas (24 y 25/12/2026: 2 en un día, de unas 48).
+# Cada corrida espera 29 minutos en el entorno «espera», que no ocupa máquina, deja pedida la siguiente y lanza el bot.
+# ENCENDIDO: «si» anda todo; «prueba» anda el reloj y el bot no hace nada; cualquier otra cosa apaga los dos.
+on:
+  workflow_dispatch:       # así se arranca
+  schedule:
+    - cron: "13,43 * * * *"  # si la cadena se cortó, la primera que GitHub lance la retoma; si está viva, no agrega otra
+permissions:
+  actions: write           # lanzar los dos workflows
+concurrency:               # una sola cadena: una corre y a lo sumo una queda en fila; la nueva reemplaza a la que estaba en fila
+  group: reloj
+  cancel-in-progress: false
+jobs:
+  reloj:
+    if: vars.ENCENDIDO == 'si' || vars.ENCENDIDO == 'sí' || vars.ENCENDIDO == 'prueba'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    environment:
+      name: espera
+      deployment: false
+    steps:
+      - name: Dejar pedida la siguiente y lanzar el bot
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          RAMA: ${{ github.event.repository.default_branch }}
+        run: |
+          insistir() { for i in $(seq 1 10); do "$@" && return 0; sleep 60; done; return 1; }
+          creada=$(insistir gh api "repos/$GH_REPO/actions/runs/$GITHUB_RUN_ID" --jq .created_at)
+          # Si el entorno no existe, GitHub lo crea sin espera y la cadena giraría sin freno
+          if [ $(( $(date +%s) - $(date -d "$creada" +%s) )) -lt 1500 ]; then
+            echo "No hubo espera: falta el entorno «espera» con 29 minutos. La cadena se corta acá."
+            exit 1
+          fi
+          insistir gh workflow run reloj.yml --ref "$RAMA"
+          insistir gh workflow run bot.yml --ref "$RAMA" -f modo=torneos -f origen=reloj
