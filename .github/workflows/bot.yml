@@ -11,7 +11,7 @@ on:
         description: "solo para puntajes: el identificador de un torneo (vacío = los de config.json)"
         type: string
   schedule:
-    - cron: "11,41 * * * *"
+    - cron: "13,43 * * * *"
 permissions:
   contents: read
 concurrency:           # nunca dos corridas a la vez: es parte de no enviar dos veces
