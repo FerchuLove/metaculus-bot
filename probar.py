@@ -3,7 +3,7 @@
   python probar.py         todas las pruebas (segundos, no gasta nada)
   python probar.py --real  una vuelta entera con el Claude de verdad contra el Metaculus de mentira
 """
-import concurrent.futures, http.server, json, os, re, subprocess, sys, tempfile, threading, time, unittest
+import concurrent.futures, contextlib, http.server, json, os, re, shutil, subprocess, sys, tempfile, threading, time, unittest
 
 AQUI = os.path.dirname(os.path.abspath(__file__))
 os.environ["METACULUS_API"] = "http://127.0.0.1:1"  # si algo se escapa, no llega a ningún lado
@@ -33,8 +33,9 @@ if modo == "deforme": fin(result="```json\n{\"values\": [1], \"options\": 3, \"p
 if modo == "fuera": fin(result="```json\n{\"probability\": 777, \"options\": {\"a\": 777}, \"values\": {\"777\": 777}, \"percentiles\": {\"1\": 777}}\n```")
 if modo == "texto": fin(result="```json\n{\"probability\": \"0.777\", \"options\": \"777\", \"values\": \"777\", \"percentiles\": 777}\n```")
 if modo == "polymarket": fin(result="Ver https://gamma-api.polymarket.com/x\n```json\n{\"probability\": 0.777}\n```")
-if modo == "cuotas" and "Do not look for betting odds" not in " ".join(sys.argv): fin(result="Kalshi da 77.7 %.\n```json\n{\"probability\": 0.777}\n```")
-if modo == "muere": sys.exit(1)
+if modo in ("cuotas", "cuotas_y_muere") and "Do not look for betting odds" not in " ".join(sys.argv): fin(result="Kalshi da 77.7 %.\n```json\n{\"probability\": 0.777}\n```")
+if modo == "veto_caro": fin(total_cost_usd=1.53, result="Kalshi da 77.7 %." if "Do not look for betting odds" not in " ".join(sys.argv) else "No sé.")
+if modo in ("muere", "cuotas_y_muere"): sys.exit(1)
 if '"probability"' in texto: d = {"probability": 0.2}
 elif '"options"' in texto: d = {"options": {"Arsenal": 0.4, "Manchester City": 0.3, "Liverpool": 0.2, "Other": 0.1}}
 elif '"values"' in texto: d = {"values": {str(i): 0.06 for i in range(15)}, "above": 0.1}
@@ -101,6 +102,21 @@ class Metaculus:
         threading.Thread(target=self.s.serve_forever, daemon=True).start()
 
 
+TURNO = threading.Lock()
+
+
+@contextlib.contextmanager
+def prestado(estado, puntajes=None):
+    """Cambia dónde guarda bot.py y de dónde saca los puntajes. De a una prueba por vez: corren cinco juntas y bot es uno solo."""
+    with TURNO:
+        antes = bot.ESTADO, bot.puntajes
+        bot.ESTADO, bot.puntajes = estado, puntajes or bot.puntajes
+        try:
+            yield
+        finally:
+            bot.ESTADO, bot.puntajes = antes
+
+
 class Corridas(unittest.TestCase):
     def setUp(self):
         self.t = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
@@ -111,13 +127,19 @@ class Corridas(unittest.TestCase):
         self.m = Metaculus(EJEMPLOS)
         self.addCleanup(self.m.s.shutdown)
 
-    def correr(self, falso="bien", **env):
+    def correr(self, falso="bien", matar=False, torneo="x", **env):
         base = {**os.environ, "GITHUB_ACTIONS": None, "GITHUB_OUTPUT": None,  # que dé igual en una PC que en GitHub
                 "METACULUS_API": self.m.url, "METACULUS_TOKEN": "de-mentira", "ANTHROPIC_API_KEY": "de-mentira",
                 "BOT_ESTADO": os.path.join(self.t.name, "estado.json"), "BOT_CLAUDE": json.dumps([sys.executable, self.falso]),
                 "FALSO_CLAUDE": falso, "TEMP": self.t.name, "HOME": self.t.name, **env}
-        r = subprocess.run([sys.executable, os.path.join(AQUI, "bot.py"), "correr", "--torneo", "x"], capture_output=True,
-                           env={k: v for k, v in base.items() if v is not None}, timeout=100)
+        orden, env = [sys.executable, os.path.join(AQUI, "bot.py"), "correr", "--torneo", torneo], {k: v for k, v in base.items() if v is not None}
+        if matar:  # lo corta en medio de una pregunta, como GitHub a los 55 minutos
+            antes, p = len(self.llamadas()), subprocess.Popen(orden, env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            while len(self.llamadas()) == antes and p.poll() is None:
+                time.sleep(0.05)
+            p.kill()
+            return p.wait()
+        r = subprocess.run(orden, capture_output=True, env=env, timeout=100)
         self.salida = r.stdout.decode("utf-8") + r.stderr.decode("utf-8", "replace")
         self.assertNotIn("Traceback", self.salida)
         return r.returncode
@@ -245,13 +267,10 @@ class Corridas(unittest.TestCase):
 
     def test_avisa_costo_promedio_y_recordatorio(self):
         self.m.q.clear()
-        cfg = {"recordatorios": {"2026-01-01": "Toca algo."}, "usd_promedio_para_avisar": 0.42, "torneos": []}
+        cfg = {"recordatorios": {"2026-01-01": "Toca algo."}, "usd_promedio_para_avisar": 0.42, "torneos": [], "tendria_que_haber_preguntas": {}}
         e = {"gasto": {}, "avisos": {}, "preguntas": {str(i): {"usd": 0.5} for i in range(40)}}
-        antes, bot.ESTADO = bot.ESTADO, os.path.join(self.t.name, "otro", "estado.json")
-        try:
+        with prestado(os.path.join(self.t.name, "otro", "estado.json")):
             self.assertEqual(bot.revision_diaria(e, cfg), 1)
-        finally:
-            bot.ESTADO = antes
         self.assertEqual(set(e["avisos"]), {"recordatorio 2026-01-01", "costo"})
 
     def test_un_torneo_no_tapa_a_otro(self):
@@ -262,14 +281,10 @@ class Corridas(unittest.TestCase):
             return [{"estado": "sin_pronostico" if t == "largo" and i < 3 else "pendiente", "cierra": "2026-12-20", "puntaje": ""}
                     for i in range(20)]
         cfg = {"recordatorios": {}, "usd_promedio_para_avisar": 1, "torneos": ["corto", "largo", "vacio"],
-               "puntaje_medio_para_buscar_un_error": -12, "primera_pregunta_a_mas_tardar": {"vacio": "2026-12-01"}}
+               "puntaje_medio_para_buscar_un_error": -12, "tendria_que_haber_preguntas": {"vacio": {"desde": "2026-12-01", "margen_dias": 0}}}
         e = {"gasto": {}, "avisos": {}, "preguntas": {}, "desde": {"corto": "2026-12-01", "largo": "2026-12-01"}}
-        antes, bot.ESTADO, bot_puntajes = bot.ESTADO, os.path.join(self.t.name, "otro2", "estado.json"), bot.puntajes
-        bot.puntajes = filas
-        try:
+        with prestado(os.path.join(self.t.name, "otro2", "estado.json"), filas):
             self.assertEqual(bot.revision_diaria(e, cfg), 1)
-        finally:
-            bot.ESTADO, bot.puntajes = antes, bot_puntajes
         self.assertEqual(set(e["avisos"]), {"perdidas largo", "vacío vacio"})
 
     def test_a_mano_nunca_verde_con_un_problema(self):
@@ -303,15 +318,11 @@ class Corridas(unittest.TestCase):
                 raise bot.Rechazo("400")
             return [{"estado": "sin_pronostico", "cierra": "2026-12-20", "puntaje": ""}] * 5
         cfg = {"recordatorios": {}, "usd_promedio_para_avisar": 1, "torneos": ["malo", "bueno"],
-               "puntaje_medio_para_buscar_un_error": -12, "primera_pregunta_a_mas_tardar": {}}
+               "puntaje_medio_para_buscar_un_error": -12, "tendria_que_haber_preguntas": {}}
         e = {"gasto": {}, "avisos": {}, "preguntas": {}, "desde": {"bueno": "2026-12-01"}}
-        antes, bot.ESTADO, bot_puntajes = bot.ESTADO, os.path.join(self.t.name, "otro3", "estado.json"), bot.puntajes
-        bot.puntajes = filas
-        try:
+        with prestado(os.path.join(self.t.name, "otro3", "estado.json"), filas):
             self.assertEqual(bot.revision_diaria(e, cfg), 1)
             self.assertTrue(os.path.exists(os.path.join(self.t.name, "otro3", "resumen.json")))
-        finally:
-            bot.ESTADO, bot.puntajes = antes, bot_puntajes
         self.assertEqual(set(e["avisos"]), {"perdidas bueno"})
 
     def test_avisa_una_racha_y_lo_que_llega_tarde(self):
@@ -323,33 +334,69 @@ class Corridas(unittest.TestCase):
                  "racha vieja, ya diluida": ([fila("sin_pronostico", 40)] * 9 + bien, False),
                  "goteo": ([fila("sin_pronostico", 40)] * 40 + bien, True)}
         cfg = {"recordatorios": {}, "usd_promedio_para_avisar": 1, "torneos": ["x"], "puntaje_medio_para_buscar_un_error": -12,
-               "primera_pregunta_a_mas_tardar": {}}
-        antes = bot.ESTADO, bot.puntajes
-        bot.ESTADO = os.path.join(self.t.name, "e", "estado.json")
-        os.makedirs(os.path.dirname(bot.ESTADO))
-        try:
-            for nombre, (filas, avisa) in casos.items():
-                with self.subTest(nombre):
-                    bot.puntajes = lambda t: filas
-                    e = {"gasto": {}, "preguntas": {}, "avisos": {}, "desde": {"x": dia(60)}}
-                    self.assertEqual(bot.revision_diaria(e, cfg), int(avisa))
-                    self.assertEqual(set(e["avisos"]), {"perdidas x"} if avisa else set())
-        finally:
-            bot.ESTADO, bot.puntajes = antes
+               "tendria_que_haber_preguntas": {}}
+        os.makedirs(os.path.join(self.t.name, "e"))
+        for nombre, (filas, avisa) in casos.items():
+            with self.subTest(nombre), prestado(os.path.join(self.t.name, "e", "estado.json"), lambda t: filas):
+                e = {"gasto": {}, "preguntas": {}, "avisos": {}, "desde": {"x": dia(60)}}
+                self.assertEqual(bot.revision_diaria(e, cfg), int(avisa))
+                self.assertEqual(set(e["avisos"]), {"perdidas x"} if avisa else set())
+
+    def test_de_a_una_cuando_comparten_el_bot(self):
+        adentro, vistos = [], []
+        def usar(n):
+            with prestado(str(n)):
+                adentro.append(n), time.sleep(0.02)
+                vistos.append((len(adentro), bot.ESTADO == str(n))), adentro.remove(n)
+        hilos = [threading.Thread(target=usar, args=(n,)) for n in range(5)]
+        for h in hilos: h.start()
+        for h in hilos: h.join()
+        self.assertEqual(vistos, [(1, True)] * 5)
+
+    def test_avisa_si_un_torneo_o_una_ronda_no_tiene_preguntas(self):
+        plan = CFG["tendria_que_haber_preguntas"]
+        for torneo, hoy, inicio in (("33232", "2027-01-27", None), ("33232", "2027-01-28", "2027-01-25"), ("33232", "2027-06-01", "2027-01-25"),
+                                    ("minibench", "2026-12-27", None), ("minibench", "2026-12-29", None),
+                                    ("minibench", "2026-12-30", "2026-12-28"), ("minibench", "2027-01-10", "2026-12-28"),
+                                    ("minibench", "2027-01-12", None), ("minibench", "2027-01-13", "2027-01-11")):
+            self.assertEqual(bot.empezo_hace_rato(plan[torneo], hoy), inicio, (torneo, hoy))
+        self.assertIsNone(bot.empezo_hace_rato(None, "2027-01-28"))
+        self.assertLessEqual({str(t) for t in CFG["torneos"]}, set(plan))
+        dia = lambda atras: (bot.ahora() - bot.dt.timedelta(days=atras)).strftime("%Y-%m-%d")
+        cfg = {"recordatorios": {}, "usd_promedio_para_avisar": 1, "torneos": ["m"], "puntaje_medio_para_buscar_un_error": -12,
+               "tendria_que_haber_preguntas": {"m": {"desde": dia(17), "margen_dias": 2, "cada_dias": 14}}}  # la ronda empezó hace 3
+        for nombre, cierres, avisa in (("ninguna", [], True), ("solo las de la ronda anterior", [15, 9], True), ("de esta", [15, 2], False)):
+            with self.subTest(nombre), prestado(os.path.join(self.t.name, "v", "estado.json"),
+                                                lambda t: [{"estado": "pendiente", "cierra": dia(n), "dia": "", "puntaje": ""} for n in cierres]):
+                e = {"gasto": {}, "preguntas": {}, "avisos": {}, "desde": {"m": dia(60)}}
+                self.assertEqual((bot.revision_diaria(e, cfg), set(e["avisos"])), (int(avisa), {"vacío m"} if avisa else set()))
+
+    def test_las_de_practica_no_cuentan(self):
+        for q in self.m.q.values():
+            q["title"] = "[PRACTICE] " + q["title"]
+        self.assertEqual(self.correr(), 0)
+        self.assertEqual((self.llamadas(), self.m.pronosticos), ([], []))
+        self.assertIn("es de práctica", self.salida)
+        self.correr(torneo=bot.AREA_DE_PRUEBA)  # en el ensayo sí, si las llaman así
+        self.assertEqual(len(self.m.pronosticos), 4)
 
     def test_pasada_la_hora_de_puntuar_no_gasta(self):
         for q in self.m.q.values():
             q["spot_scoring_time"] = (bot.ahora() - bot.dt.timedelta(minutes=1)).isoformat()
         self.assertEqual(self.correr(), 0)
         self.assertEqual((self.llamadas(), self.m.pronosticos), ([], []))
+        self.correr(torneo=bot.AREA_DE_PRUEBA)  # el ensayo no tiene puntaje: vale mientras esté abierta
+        self.assertEqual(len(self.m.pronosticos), 4)
+        with open(os.path.join(AQUI, ".github", "workflows", "bot.yml"), encoding="utf-8") as f:
+            self.assertIn(f"--torneo {bot.AREA_DE_PRUEBA}'", f.read())
 
     def test_primero_lo_que_se_puntua_antes(self):
         def en(m):
             return (bot.ahora() + bot.dt.timedelta(minutes=m)).isoformat()
         q = {"scheduled_close_time": en(100)}
-        self.assertAlmostEqual(bot.minutos_utiles(q), 100, 0)
-        self.assertAlmostEqual(bot.minutos_utiles({**q, "spot_scoring_time": en(30)}), 30, 0)
-        self.assertAlmostEqual(bot.minutos_utiles({**q, "spot_scoring_time": en(-30)}), -30, 0)
+        self.assertAlmostEqual(bot.minutos_utiles(q, "x"), 100, 0)
+        self.assertAlmostEqual(bot.minutos_utiles({**q, "spot_scoring_time": en(30)}, "x"), 30, 0)
+        self.assertAlmostEqual(bot.minutos_utiles({**q, "spot_scoring_time": en(-30)}, "x"), -30, 0)
 
     def test_vedados_con_subdominios(self):
         self.correr()
@@ -375,6 +422,42 @@ class Corridas(unittest.TestCase):
         self.correr("polymarket")
         self.assertEqual({r["intentos"] for r in self.estado()["preguntas"].values()}, {3})
         self.assertEqual(self.m.pronosticos, [])
+
+    def una_sola(self):
+        self.setUp()
+        self.m.q = {i: q for i, q in self.m.q.items() if "cyclone" in json.dumps(q)}
+        self.assertEqual(len(self.m.q), 1)
+
+    def test_el_intento_de_mas_no_pasa_de_dos_topes(self):
+        tope = CFG["tope_usd_por_pregunta"]
+        casos = ((("polymarket",) * 4, 3, 0.36),               # descartes baratos: tiene el de más
+                 (("cuotas_y_muere",) * 4, 2, 0.12 + tope),    # el segundo cobró, o eso se supone: no lo tiene
+                 (("muere_siempre", "cuotas", "bien"), 2, 0.12 + tope),  # lo mismo si el descarte viene después
+                 (("veto_caro",) * 4, 2, 3.06))                # pasarse por centavos no le saca el segundo
+        for modos, llamadas, usd in casos:
+            with self.subTest(modos):
+                self.una_sola()
+                salidas = [(self.correr(m), self.salida) for m in modos]
+                self.assertEqual((len(self.llamadas()), self.m.pronosticos), (llamadas, []))
+                self.assertAlmostEqual(self.estado()["gasto"][bot.mes()], usd)
+                r = next(iter(self.estado()["preguntas"].values()))
+                self.assertEqual((r["estado"], r["usd"]), ("perdida", round(usd, 4)))
+                self.assertEqual([c for c, s in salidas if "se perdió" in s], [1])  # avisa una sola vez
+
+    def test_el_borde_del_intento_de_mas(self):
+        tope = CFG["tope_usd_por_pregunta"]
+        for vedadas, usd, tiene in ((0, 0, 2), (1, 0.3, 3), (1, tope, 3), (1, tope + 0.01, 2), (2, 0.3, 3)):
+            self.assertEqual(bot.intentos_que_tiene({"vedadas": vedadas, "usd": usd}, CFG), tiene, (vedadas, usd))
+
+    def test_un_intento_cortado_cuenta_y_avisa(self):
+        self.una_sola()
+        for _ in range(2):
+            self.correr("cuelga", matar=True)
+        self.assertAlmostEqual(next(iter(self.estado()["preguntas"].values()))["usd"], 2 * CFG["tope_usd_por_pregunta"])
+        self.assertEqual(self.correr(), 1)
+        self.assertIn("se perdió", self.salida)
+        self.assertEqual((self.correr(), len(self.llamadas())), (0, 2))
+        self.assertNotIn("se perdió", self.salida)
 
     def test_el_reintento_por_veto_respeta_el_tope(self):
         self.poner_gasto(88.7)  # entran 88,70, 88,82 y 88,94
@@ -417,9 +500,7 @@ class Corridas(unittest.TestCase):
         tope = CFG["tope_usd_por_pregunta"]
         for falso, costo in (("cobra", 0.5), ("muere_siempre", tope)):  # si no se sabe cuánto costó, cuenta el máximo
             with self.subTest(falso):
-                self.setUp()
-                self.m.q = {i: q for i, q in self.m.q.items() if "cyclone" in json.dumps(q)}
-                self.assertEqual(len(self.m.q), 1)
+                self.una_sola()
                 for _ in range(6):
                     self.correr(falso)
                 self.assertEqual(len(self.llamadas()), CFG["max_intentos_por_pregunta"])
@@ -484,6 +565,50 @@ class Corridas(unittest.TestCase):
                 for origen in ("", "reloj"):
                     corre = bool(eval(regla, {"__builtins__": {}}, {"modo": modo, "llave": llave, "origen": origen}))
                     self.assertEqual(corre, modo != "torneos" or llave in ("si", "sí"), (modo, llave, origen))
+
+    def test_la_cadena_del_reloj(self):
+        """El paso de reloj.yml, tal cual, con un GitHub de mentira y sin esperar entre reintentos."""
+        with open(os.path.join(AQUI, ".github", "workflows", "reloj.yml"), encoding="utf-8") as f:
+            paso = re.search(r"\n        run: \|\n((?:          .*\n?|\n)+)", f.read()).group(1)
+        bash = shutil.which("bash")
+        if os.name == "nt":  # el primero de Windows puede ser el de WSL: va el que trae Git
+            bash = os.path.join(subprocess.check_output(["git", "--exec-path"], text=True).strip(), "..", "..", "..", "bin", "bash.exe")
+        falso = """sleep() { :; }
+gh() {
+  echo "$*" >> llamadas; n=$(wc -l < llamadas)
+  bien() { if [ "$1" = api ]; then date -u -d "-${HACE:-29} minutes" +%Y-%m-%dT%H:%M:%SZ; fi; }
+  case "$CASO $1" in
+    "una "*) if [ "$n" = 1 ]; then echo '{"message":"x"}'; return 1; fi; bien "$1" ;;
+    "siempre api") echo '{"message":"x"}'; return 1 ;;
+    "vacia api") echo ;;
+    "nula api") echo null ;;
+    "lanzar workflow") if [ "$n" = 2 ]; then return 1; fi ;;
+    *) bien "$1" ;;
+  esac
+}
+"""
+        pedidos = ["workflow run reloj.yml --ref main", "workflow run bot.yml --ref main -f modo=torneos -f origen=reloj"]
+        for caso, hace, consultas, lanza in (("bien", 29, 1, pedidos), ("una", 29, 2, pedidos), ("lanzar", 29, 1, pedidos[:1] + pedidos),
+                                             ("bien", 1, 1, []), ("una", 1, 2, []), ("siempre", 29, 10, []), ("vacia", 29, 10, []), ("nula", 29, 10, [])):
+            with self.subTest(f"{caso}, {hace}"), tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as t:
+                with open(os.path.join(t, "paso.sh"), "w", encoding="utf-8", newline="\n") as f:
+                    f.write(falso + re.sub("(?m)^ {10}", "", paso))
+                r = subprocess.run([bash, "-e", "paso.sh"], cwd=t, capture_output=True, timeout=60, env={
+                    **os.environ, "CASO": caso, "HACE": str(hace), "GH_REPO": "a/b", "GITHUB_RUN_ID": "7", "RAMA": "main"})
+                with open(os.path.join(t, "llamadas"), encoding="utf-8") as f:
+                    llamadas = f.read().splitlines()
+                self.assertEqual((r.returncode, len([x for x in llamadas if x.startswith("api repos/a/b/actions/runs/7")]),
+                                  [x for x in llamadas if x.startswith("workflow")]), (0 if lanza else 1, consultas, lanza), r.stdout + r.stderr)
+
+    def test_las_claves_tienen_nombres_que_las_corridas_viejas_no_leen(self):
+        with open(os.path.join(AQUI, ".github", "workflows", "bot.yml"), encoding="utf-8") as f:
+            flujo = f.read()
+        self.assertEqual(sorted(re.findall(r"(\w+): \$\{\{ secrets\.(\w+) \}\}", flujo)),
+                         [("ANTHROPIC_API_KEY", "CLAVE_CLAUDE"), ("METACULUS_TOKEN", "CLAVE_METACULUS")])
+        self.assertEqual(len(re.findall(r"\bsecrets\b", flujo)), 2)
+        for nombre, secreto in (("METACULUS_TOKEN", "CLAVE_METACULUS"), ("ANTHROPIC_API_KEY", "CLAVE_CLAUDE")):
+            self.assertEqual(self.correr(**{nombre: None}), 1)
+            self.assertIn(f"el secreto {secreto})", self.salida)
 
     def test_el_agente_solo_puede_buscar_y_leer(self):
         self.correr()

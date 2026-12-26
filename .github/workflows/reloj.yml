@@ -27,7 +27,12 @@ jobs:
           RAMA: ${{ github.event.repository.default_branch }}
         run: |
           insistir() { for i in $(seq 1 10); do "$@" && return 0; sleep 60; done; return 1; }
-          creada=$(insistir gh api "repos/$GH_REPO/actions/runs/$GITHUB_RUN_ID" --jq .created_at)
+          # Cuando falla, gh escribe el error donde iría la fecha: cada intento empieza de cero y vale solo si trajo una fecha
+          leer_pedido() { creada=$(gh api "repos/$GH_REPO/actions/runs/$GITHUB_RUN_ID" --jq .created_at) && [[ $creada =~ ^20[0-9-]+T[0-9:]+Z$ ]]; }
+          if ! insistir leer_pedido; then
+            echo "GitHub no dijo cuándo se pidió esta corrida. La cadena se corta acá."
+            exit 1
+          fi
           # Si el entorno no existe, GitHub lo crea sin espera y la cadena giraría sin freno
           if [ $(( $(date +%s) - $(date -d "$creada" +%s) )) -lt 1500 ]; then
             echo "No hubo espera: falta el entorno «espera» con 29 minutos. La cadena se corta acá."

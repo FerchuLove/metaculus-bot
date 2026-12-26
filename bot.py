@@ -20,6 +20,7 @@ PERCENTILES = (1, 5, 10, 20, 30, 40, 50, 60, 70, 80, 90, 95, 99)
 MAX_VALORES_DISCRETOS = 40
 SEGUNDOS_POR_PREGUNTA = int(os.environ.get("BOT_ESPERA", 600)) if ES_ENSAYO else 600  # la más lenta medida tardó 363
 MINUTOS_POR_CORRIDA = 40  # el workflow corta a los 60; una pregunta tarda hasta 10
+AREA_DE_PRUEBA = "bot-testing-area"  # las preguntas del ensayo: sin puntaje
 SITIOS_VEDADOS = ("metaculus.com", "polymarket.com", "kalshi.com")
 
 
@@ -142,10 +143,10 @@ def ya_pronosticada(q):
     return bool((q["my_forecasts"] or {}).get("latest"))
 
 
-def minutos_utiles(q):
+def minutos_utiles(q, torneo):
     """Minutos hasta el cierre o hasta que se toma el puntaje, lo que venga antes. Lo que llega después de esa hora
-    vale 0 (scoring/score_math.py de Metaculus): no se paga por preguntarlo."""
-    horas = [q.get("actual_close_time") or q["scheduled_close_time"], q.get("spot_scoring_time")]
+    vale 0 (scoring/score_math.py de Metaculus): no se paga por preguntarlo. En el área de prueba no hay puntaje que perder."""
+    horas = [q.get("actual_close_time") or q["scheduled_close_time"], None if torneo == AREA_DE_PRUEBA else q.get("spot_scoring_time")]
     return min((dt.datetime.fromisoformat(h.replace("Z", "+00:00")) - ahora()).total_seconds() / 60 for h in horas if h)
 
 
@@ -156,7 +157,9 @@ def preguntas(torneo, **filtros):
                 with_cp="true", **filtros)  # sin with_cp, Metaculus no manda my_forecasts en la lista
         for p in r["results"]:
             q = p.get("question")
-            if q and q.get("type") in TIPOS:
+            if torneo != AREA_DE_PRUEBA and "[practice]" in f"{p.get('title')} {(q or {}).get('title')}".lower():
+                print(f"torneo {torneo}: el post {p['id']} es de práctica; ni se pronostica ni cuenta")
+            elif q and q.get("type") in TIPOS:
                 salida.append((p["id"], q))
         desde += 50
         if not r.get("next") or not r["results"]:
@@ -520,6 +523,15 @@ def decirle_a_github(linea):
             f.write(linea + "\n")
 
 
+def empezo_hace_rato(plan, hoy):
+    """El día en que empezó el torneo, o su ronda en curso si se repite; None si no empezó o todavía está en el margen."""
+    if not plan or hoy < plan["desde"]:
+        return None
+    hoy, desde = dt.date.fromisoformat(hoy), dt.date.fromisoformat(plan["desde"])
+    pasaron = (hoy - desde).days % plan.get("cada_dias", 10 ** 6)
+    return str(hoy - dt.timedelta(days=pasaron)) if pasaron >= plan["margen_dias"] else None
+
+
 def revision_diaria(e, cfg):
     """Una vez por día: recordatorios, costo promedio, puntajes absurdos y una copia del gasto para guardar aparte."""
     hoy, codigo, falta = ahora().strftime("%Y-%m-%d"), 0, False
@@ -549,9 +561,10 @@ def revision_diaria(e, cfg):
                 codigo |= avisar(e, f"perdidas {t}", f"torneo {t}: de las últimas {len(grupo)} preguntas cerradas, {sin} quedaron sin "
                                                      f"pronóstico y {tarde} sin puntaje, por llegar tarde. Avisale a Claude.", cada_dias=3)
                 break
-        if not filas and hoy >= cfg["primera_pregunta_a_mas_tardar"].get(str(t), "9999"):
-            codigo |= avisar(e, f"vacío {t}", f"el torneo {t} ya tendría que haber empezado y no tiene ninguna pregunta: puede "
-                                              "haber cambiado de número. Avisale a Claude.", cada_dias=3)
+        inicio = empezo_hace_rato(cfg["tendria_que_haber_preguntas"].get(str(t)), hoy)
+        if inicio and not any(f["cierra"] >= inicio for f in filas):
+            codigo |= avisar(e, f"vacío {t}", f"el torneo {t} no tiene ninguna pregunta desde el {inicio}, cuando tenía que empezar: puede "
+                                              "haber cambiado de número o de fecha. Avisale a Claude.", cada_dias=3)
         if len(notas) >= 40 and sum(notas) / len(notas) <= cfg["puntaje_medio_para_buscar_un_error"]:
             codigo |= avisar(e, f"puntaje {t}", f"los puntajes del torneo {t} son tan malos que puede haber un error de "
                                                 "programa (unidades, distribución). Avisale a Claude.", cada_dias=7)
@@ -576,8 +589,10 @@ def bajar_puntajes(cfg):
 
 
 def intentos_que_tiene(r, cfg):
-    """Un descarte por un sitio vedado no le saca a la pregunta ninguno de sus intentos."""
-    return cfg["max_intentos_por_pregunta"] + min(r.get("vedadas", 0), 1)
+    """Los de siempre, que no miran el gasto. Un descarte por un sitio vedado suma uno, solo si con ese la pregunta no puede
+    pasar de lo que ya podían costar los de siempre."""
+    siempre, tope = cfg["max_intentos_por_pregunta"], cfg["tope_usd_por_pregunta"]
+    return siempre + (1 if r.get("vedadas") and r["usd"] + tope <= siempre * tope else 0)
 
 
 def correr(cfg):
@@ -587,9 +602,9 @@ def correr(cfg):
         codigo = avisar(e, "memoria", "arranca sin memoria de lo gastado. Es normal la primera vez y después de una pausa larga; "
                                       "si no, avisale a Claude: los topes del mes volvieron a cero.")
     if not clave_real("METACULUS_TOKEN"):
-        return avisar(e, "token", "falta METACULUS_TOKEN. No se hizo nada.")
+        return avisar(e, "token", "falta METACULUS_TOKEN (en GitHub, el secreto CLAVE_METACULUS). No se hizo nada.")
     if not clave_real("ANTHROPIC_API_KEY") and not (ES_ENSAYO and os.environ.get("BOT_SESION_DEL_PLAN")):
-        return avisar(e, "clave", "falta ANTHROPIC_API_KEY. No se hizo nada.")
+        return avisar(e, "clave", "falta ANTHROPIC_API_KEY (en GitHub, el secreto CLAVE_CLAUDE). No se hizo nada.")
     hechas, enviadas, empezo = 0, 0, time.monotonic()
 
     def mandar(qid):
@@ -612,6 +627,12 @@ def correr(cfg):
                 r.pop("envio", None), r.pop("comentario", None)
             codigo |= avisar(e, "rechazo", f"pregunta {qid}: Metaculus no lo aceptó ({x}).")
 
+    def ver_si_se_perdio(qid, r, motivo):
+        nonlocal codigo
+        if r["estado"] == "sin_respuesta" and r["intentos"] >= intentos_que_tiene(r, cfg):
+            r["estado"] = "perdida"
+            codigo |= avisar(e, "perdida", f"pregunta {qid}: se perdió después de {r['intentos']} intentos ({motivo}).")
+
     # Solo lo pendiente de los torneos de esta corrida: un ensayo no manda nada a uno con puntaje.
     for qid in [i for i, r in e["preguntas"].items()
                 if r["estado"] in ("listo", "falta_comentario") and r["torneo"] in map(str, cfg["torneos"])]:
@@ -629,11 +650,13 @@ def correr(cfg):
             continue
         print(f"torneo {t}: {len(abiertas)} abiertas")
         e.setdefault("desde", {}).setdefault(str(t), ahora().strftime("%Y-%m-%d"))
-        for post, q in sorted(abiertas, key=lambda a: minutos_utiles(a[1])):
+        for post, q in sorted(abiertas, key=lambda a: minutos_utiles(a[1], t)):
             r = e["preguntas"].get(str(q["id"]))
-            if q["id"] in vistas or minutos_utiles(q) < cfg["minutos_minimos_antes_del_cierre"]:
+            if r:
+                ver_si_se_perdio(q["id"], r, "el último no llegó a terminar")
+            if q["id"] in vistas or minutos_utiles(q, t) < cfg["minutos_minimos_antes_del_cierre"]:
                 continue
-            if r and (r["estado"] != "sin_respuesta" or r["intentos"] >= intentos_que_tiene(r, cfg)):
+            if r and r["estado"] != "sin_respuesta":
                 continue
             vistas.add(q["id"])
             try:
@@ -655,7 +678,7 @@ def correr(cfg):
                              + (f", de los que {supuesto:.2f} son supuestos: la IA falló sin decir cuánto gastó" if supuesto else "")
                              + ". Se frena antes de gastar más.")
             continue
-        if minutos_utiles(q) < cfg["minutos_minimos_antes_del_cierre"]:
+        if minutos_utiles(q, torneo) < cfg["minutos_minimos_antes_del_cierre"]:
             continue  # se hizo tarde mientras se pronosticaban las anteriores
         qid, m, reserva = str(q["id"]), mes(), cfg["tope_usd_por_pregunta"]
         r = e["preguntas"].setdefault(qid, {"post": post, "torneo": str(torneo), "estado": "sin_respuesta", "intentos": 0, "usd": 0})
@@ -663,34 +686,33 @@ def correr(cfg):
         # Se anota el tope antes de preguntar: si este programa se corta, el gasto queda contado de más, no de menos.
         # Lo mismo si el que muere es el cliente, sin decir cuánto gastó.
         anotar_gasto(e, m, torneo, reserva, reserva)
+        r["usd"] = round(r["usd"] + reserva, 4)
         guardar_estado(e)
         try:
             envio, texto, usd = pronosticar(q, cfg, not r.get("vedadas"))
         except SinIA as x:
             costo = reserva if x.usd is None else x.usd
             anotar_gasto(e, m, torneo, costo - reserva, 0 if x.usd is None else -reserva)
-            r["usd"] = round(r["usd"] + costo, 4)
+            r["usd"] = round(r["usd"] + costo - reserva, 4)
             r["fallas_ia"] = r.get("fallas_ia", 0) + 1
             if not costo:  # el intento se devuelve solo si se sabe que no costó: si no, se repetiría pagando cada media hora
                 r["intentos"] -= 1
             codigo |= avisar(e, "ia", f"la IA no está disponible ({x}). Se corta esta corrida.")
-            if r["intentos"] >= intentos_que_tiene(r, cfg):
-                codigo |= avisar(e, "perdida", f"pregunta {qid}: se perdió después de {r['intentos']} intentos que fallaron y costaron.")
+            ver_si_se_perdio(qid, r, "la IA falló y cobró")
             break
         costo = reserva if usd is None else usd
         anotar_gasto(e, m, torneo, costo - reserva, 0 if usd is None else -reserva)
-        r["usd"] = round(r["usd"] + costo, 4)
+        r["usd"] = round(r["usd"] + costo - reserva, 4)
         r["hora"] = ahora().isoformat(timespec="seconds")
         hechas += 1
         if envio is None:
             print(f"  pregunta {qid}: sin pronóstico válido ({texto}), USD {costo:.3f}")
             if isinstance(texto, Vedado):
                 r["vedadas"] = r.get("vedadas", 0) + 1
-                if r["vedadas"] == 1:
-                    cola.append((post, q, torneo))
+            ver_si_se_perdio(qid, r, texto)
+            if r["estado"] == "sin_respuesta" and isinstance(texto, Vedado) and r["vedadas"] == 1:
+                cola.append((post, q, torneo))
             guardar_estado(e)
-            if r["intentos"] >= intentos_que_tiene(r, cfg):
-                codigo |= avisar(e, "perdida", f"pregunta {qid}: se perdió después de {r['intentos']} intentos ({texto}).")
             continue
         r.update(estado="listo", envio=envio, comentario=texto)
         guardar_estado(e)

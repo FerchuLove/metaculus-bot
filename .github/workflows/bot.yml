@@ -48,8 +48,9 @@ jobs:
         env:
           QUE: ${{ inputs.modo == 'ensayo' && 'correr --torneo bot-testing-area' || inputs.modo == 'puntajes' && format('puntajes {0} {1}', inputs.torneo && '--torneo' || '', inputs.torneo) || 'correr' }}
           A_MANO: ${{ inputs.origen != 'reloj' }}
-          METACULUS_TOKEN: ${{ secrets.METACULUS_TOKEN }}
-          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+          # Nombres que ninguna versión anterior lee: relanzada con «Re-run», una corrida vieja (que no miraba la llave) sale sin claves
+          METACULUS_TOKEN: ${{ secrets.CLAVE_METACULUS }}
+          ANTHROPIC_API_KEY: ${{ secrets.CLAVE_CLAUDE }}
       - uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
         if: always()
         with: { path: estado, key: "estado-${{ github.run_id }}-${{ github.run_attempt }}" }

@@ -11,7 +11,10 @@
   "dias_sin_enviar_para_avisar": 7,
   "usd_promedio_para_avisar": 0.42,
   "puntaje_medio_para_buscar_un_error": -12,
-  "primera_pregunta_a_mas_tardar": {"33232": "2027-01-28"},
+  "tendria_que_haber_preguntas": {
+    "33232": {"desde": "2027-01-25", "margen_dias": 3},
+    "minibench": {"desde": "2026-12-28", "margen_dias": 2, "cada_dias": 14}
+  },
   "recordatorios": {
     "2027-01-18": "Falta el registro B del preregistro: datos de la temporada, y bajar el tope de MiniBench de 60 a 50. Avisale a Claude.",
     "2027-02-09": "Toca decidir si MiniBench sigue (tres rondas cerradas). Avisale a Claude.",
